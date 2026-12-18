@@ -196,11 +196,21 @@ static IMP gOrig_gcDoneAuth;
 static IMP gOrig_vcDoneAuth;
 static IMP gOrig_vcVerifyPlayer;
 
+static int gNBAGCLocalResolveCalls = 0;
+static void NBAGCLogLocalResolve(const char *which) {
+    int n = __sync_add_and_fetch(&gNBAGCLocalResolveCalls, 1);
+    if (n <= 30 || (n % 200) == 0) {
+        NBAGCLog(@"%s +[GKLocalPlayer %s] -> fake (call #%d)", kNBAGCTag, which, n);
+    }
+}
+
 static GKLocalPlayer *nb_hook_localPlayer(id self, SEL _cmd) {
+    NBAGCLogLocalResolve("localPlayer");
     return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
 }
 
 static GKLocalPlayer *nb_hook_local(id self, SEL _cmd) {
+    NBAGCLogLocalResolve("local");
     return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
 }
 
@@ -449,7 +459,12 @@ static IMP gOrig_real_isAuthenticated;
 static IMP gOrig_real_setAuthHandler;
 static IMP gOrig_real_fetchItems;
 
+static int gNBAGCRealIsAuthCalls = 0;
 static BOOL nb_real_isAuthenticated(id self, SEL _cmd) {
+    int n = __sync_add_and_fetch(&gNBAGCRealIsAuthCalls, 1);
+    if (n <= 30 || (n % 200) == 0) {
+        NBAGCLog(@"real GKLocalPlayer -isAuthenticated -> YES (call #%d)", n);
+    }
     return YES;
 }
 
@@ -503,10 +518,10 @@ static void NBAGCLog(NSString *fmt, ...) {
     if (!gNBAGCTracePath[0]) return;
     FILE *fp = fopen(gNBAGCTracePath, "a");
     if (!fp) return;
-    // 超过 1.5MB 直接清空重来，防止无限增长
+    // 超过 4MB 直接清空重来，防止无限增长
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
-    if (sz > 1536 * 1024) {
+    if (sz > 4096 * 1024) {
         fclose(fp);
         fp = fopen(gNBAGCTracePath, "w");
         if (!fp) return;
@@ -567,6 +582,233 @@ static void NBAGCLog(NSString *fmt, ...) {
 }
 
 @end
+
+#pragma mark - v7：纯诊断探针（只记录，不改业务行为）
+
+// 目标：确认 v6 之后仍弹「请登录 Game Center 以继续。」时，C++ 主用户流程卡在哪一步：
+//   1. VCONLINE_GAMECENTER_MANAGER registerEventHandler 注册的 8 个 NSNotification 有没有发出来；
+//   2. SetupEventCallbackEvent 的 userInfo[@"eventCallback"] 是否送进
+//      GAMECENTER_MANAGER handleSetupEventCallback:（VCONLINE 同名方法体只有一条 ret）；
+//   3. GAMECENTER_MANAGER.eventCallback 到底有没有被装上（setEventCallback: 是否被调用）；
+//   4. invokeEventCallback:@"AUTHENTICATED" 时 eventCallback 是 SET 还是 nil；
+//   5. getUser:fromPlayer: 填进 C++ 用户结构里的 id/alias 是不是假身份的值。
+// 全部只做 swizzle 包装 + 日志，不修改任何返回值/业务逻辑。
+
+static NSString *NBAGCClassOf(id o) {
+    if (!o) return @"(nil)";
+    @try { return NSStringFromClass([o class]); } @catch (id e) { return @"(?)"; }
+}
+
+static NSString *NBAGCBriefShallow(id o) {
+    if (!o) return @"nil";
+    @try {
+        if ([o isKindOfClass:[NSString class]]) {
+            NSString *s = (NSString *)o;
+            return s.length > 120 ? [[s substringToIndex:120] stringByAppendingString:@"..."] : s;
+        }
+        if ([o isKindOfClass:[NSData class]]) {
+            return [NSString stringWithFormat:@"NSData(%lu)", (unsigned long)[(NSData *)o length]];
+        }
+        if ([o isKindOfClass:[NSNumber class]]) {
+            return [o description];
+        }
+        return NSStringFromClass([o class]);
+    } @catch (id e) {
+        return @"(err)";
+    }
+}
+
+static NSString *NBAGCBrief(id o) {
+    if (!o) return @"(nil)";
+    @try {
+        if ([o isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)o;
+            NSMutableArray *parts = [NSMutableArray array];
+            for (id k in dict) {
+                id v = dict[k];
+                [parts addObject:[NSString stringWithFormat:@"%@=%@", NBAGCBriefShallow(k), NBAGCBriefShallow(v)]];
+            }
+            return [NSString stringWithFormat:@"{%@}", [parts componentsJoinedByString:@", "]];
+        }
+        if ([o isKindOfClass:[NSString class]] || [o isKindOfClass:[NSData class]] || [o isKindOfClass:[NSNumber class]]) {
+            return NBAGCBriefShallow(o);
+        }
+        NSString *d = nil;
+        @try { d = [o description]; } @catch (id e) { d = nil; }
+        if (!d) d = @"";
+        if (d.length > 200) d = [[d substringToIndex:200] stringByAppendingString:@"..."];
+        return [NSString stringWithFormat:@"%@:%@", NSStringFromClass([o class]), d];
+    } @catch (id e) {
+        return @"(brief-err)";
+    }
+}
+
+// 读 GAMECENTER_MANAGER.eventCallback（KVC 走 getter），只返回 SET/nil 判定用
+static id NBAGCGetEventCallback(id mgr) {
+    @try {
+        return [mgr valueForKey:@"eventCallback"];
+    } @catch (id e) {
+        return nil;
+    }
+}
+
+static BOOL NBAGCIsNoisyNotification(NSString *name) {
+    if (name.length == 0) return NO;
+    static NSArray *prefixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        prefixes = @[@"UIKeyboard", @"UIApplication", @"UIScene", @"UIWindow", @"UIText",
+                     @"NSLocale", @"NSCurrentLocale", @"NSSystemTimeZone", @"NSUserDefaults",
+                     @"AVAudioSession", @"AVPlayer", @"MPNowPlaying", @"UISystemKeyboard",
+                     @"_UI", @"NSManagedObjectContext", @"NSThread", @"WebKit",
+                     @"UIStatusBar", @"UIScreen", @"UIViewController", @"NSHTTPCookie",
+                     @"GK", @"NSExtension", @"CloudKit", @"NSFileCoordinator"];
+    });
+    for (NSString *p in prefixes) {
+        if ([name hasPrefix:p]) return YES;
+    }
+    return NO;
+}
+
+static IMP gOrig_nc_post3;
+static IMP gOrig_nc_post2;
+static IMP gOrig_nc_addObs;
+static IMP gOrig_nc_addObsBlock;
+
+static void nb_trace_nc_post3(id self, SEL _cmd, NSString *name, id object, id userInfo) {
+    if (!NBAGCIsNoisyNotification(name)) {
+        NBAGCLog(@"ncPost3 name=%@ obj=%@ userInfo=%@",
+                 name ?: @"(nil)", NBAGCClassOf(object), NBAGCBrief(userInfo));
+    }
+    if (gOrig_nc_post3) ((void (*)(id, SEL, id, id, id))gOrig_nc_post3)(self, _cmd, name, object, userInfo);
+}
+
+static void nb_trace_nc_post2(id self, SEL _cmd, NSString *name, id object) {
+    if (!NBAGCIsNoisyNotification(name)) {
+        NBAGCLog(@"ncPost2 name=%@ obj=%@", name ?: @"(nil)", NBAGCClassOf(object));
+    }
+    if (gOrig_nc_post2) ((void (*)(id, SEL, id, id))gOrig_nc_post2)(self, _cmd, name, object);
+}
+
+static void nb_trace_nc_addObs(id self, SEL _cmd, id observer, SEL sel, NSString *name, id object) {
+    NBAGCLog(@"ncAddObserver observer=%@ sel=%@ name=%@ obj=%@",
+             NBAGCClassOf(observer), sel ? NSStringFromSelector(sel) : @"(null)",
+             name ?: @"(nil)", NBAGCClassOf(object));
+    if (gOrig_nc_addObs) ((void (*)(id, SEL, id, SEL, id, id))gOrig_nc_addObs)(self, _cmd, observer, sel, name, object);
+}
+
+static id nb_trace_nc_addObsBlock(id self, SEL _cmd, NSString *name, id object, id queue, id block) {
+    NBAGCLog(@"ncAddObserverBlock name=%@ obj=%@ queue=%@ block=%p",
+             name ?: @"(nil)", NBAGCClassOf(object), NBAGCClassOf(queue), (__bridge void *)block);
+    if (gOrig_nc_addObsBlock) {
+        return ((id (*)(id, SEL, id, id, id, id))gOrig_nc_addObsBlock)(self, _cmd, name, object, queue, block);
+    }
+    return nil;
+}
+
+#pragma mark v7: GAMECENTER_MANAGER 事件回调探针
+
+static IMP gOrig_gc_setEventCallback;
+static IMP gOrig_gc_handleSetup;
+static IMP gOrig_gc_invoke;
+static IMP gOrig_gc_getUser;
+static IMP gOrig_gc_handleAuthPlayer;
+
+static void nb_trace_gc_setEventCallback(id self, SEL _cmd, id cb) {
+    NBAGCLog(@"GC_MGR setEventCallback: cb=%p (%@)", (__bridge void *)cb, cb ? @"SET" : @"nil");
+    if (gOrig_gc_setEventCallback) ((void (*)(id, SEL, id))gOrig_gc_setEventCallback)(self, _cmd, cb);
+}
+
+static void nb_trace_gc_handleSetup(id self, SEL _cmd, id note) {
+    NBAGCLog(@"GC_MGR handleSetupEventCallback: ENTER note=%@ cbBefore=%@",
+             NBAGCBrief(note), NBAGCGetEventCallback(self) ? @"SET" : @"nil");
+    if (gOrig_gc_handleSetup) ((void (*)(id, SEL, id))gOrig_gc_handleSetup)(self, _cmd, note);
+    NBAGCLog(@"GC_MGR handleSetupEventCallback: EXIT cbAfter=%@",
+             NBAGCGetEventCallback(self) ? @"SET" : @"nil");
+}
+
+static void nb_trace_gc_invoke(id self, SEL _cmd, id name, id data) {
+    id cb = NBAGCGetEventCallback(self);
+    NBAGCLog(@"GC_MGR invokeEventCallback name=%@ data=%@ cb=%@",
+             NBAGCBrief(name), NBAGCBrief(data), cb ? @"SET" : @"nil");
+    if (gOrig_gc_invoke) ((void (*)(id, SEL, id, id))gOrig_gc_invoke)(self, _cmd, name, data);
+}
+
+static void nb_trace_gc_getUser(id self, SEL _cmd, void *buf, id player) {
+    if (gOrig_gc_getUser) ((void (*)(id, SEL, void *, id))gOrig_gc_getUser)(self, _cmd, buf, player);
+    NBAGCLog(@"GC_MGR getUser:fromPlayer: player=%@ buf0='%.120s'",
+             player ? NBAGCBrief(player) : @"(nil)", buf ? (const char *)buf : "");
+}
+
+static void nb_trace_gc_handleAuthPlayer(id self, SEL _cmd, id note) {
+    NBAGCLog(@"GC_MGR handleAuthenticatePlayer: note=%@", NBAGCBrief(note));
+    if (gOrig_gc_handleAuthPlayer) ((void (*)(id, SEL, id))gOrig_gc_handleAuthPlayer)(self, _cmd, note);
+}
+
+#pragma mark v7: VCONLINE_GAMECENTER_MANAGER 事件/身份探针
+
+static IMP gOrig_vc_handleSetup;
+static IMP gOrig_vc_handleAuthPlayer;
+static IMP gOrig_vc_handleGenIdentity;
+static IMP gOrig_vc_getUser;
+static IMP gOrig_vc_registerHandler;
+
+static void nb_trace_vc_handleSetup(id self, SEL _cmd, id note) {
+    NBAGCLog(@"VC_MGR handleSetupEventCallback: note=%@ (body is ret)", NBAGCBrief(note));
+    if (gOrig_vc_handleSetup) ((void (*)(id, SEL, id))gOrig_vc_handleSetup)(self, _cmd, note);
+}
+
+static void nb_trace_vc_handleAuthPlayer(id self, SEL _cmd, id note) {
+    NBAGCLog(@"VC_MGR handleAuthenticatePlayer: note=%@", NBAGCBrief(note));
+    if (gOrig_vc_handleAuthPlayer) ((void (*)(id, SEL, id))gOrig_vc_handleAuthPlayer)(self, _cmd, note);
+}
+
+static void nb_trace_vc_handleGenIdentity(id self, SEL _cmd, id note) {
+    NBAGCLog(@"VC_MGR handleGenerateIdentity: note=%@", NBAGCBrief(note));
+    if (gOrig_vc_handleGenIdentity) ((void (*)(id, SEL, id))gOrig_vc_handleGenIdentity)(self, _cmd, note);
+}
+
+static void nb_trace_vc_getUser(id self, SEL _cmd, void *buf, id player) {
+    if (gOrig_vc_getUser) ((void (*)(id, SEL, void *, id))gOrig_vc_getUser)(self, _cmd, buf, player);
+    NBAGCLog(@"VC_MGR getUser:fromPlayer: player=%@ buf0='%.100s'",
+             player ? NBAGCBrief(player) : @"(nil)", buf ? (const char *)buf : "");
+}
+
+static void nb_trace_vc_registerHandler(id self, SEL _cmd) {
+    NBAGCLog(@"VC_MGR registerEventHandler ENTER");
+    if (gOrig_vc_registerHandler) ((void (*)(id, SEL))gOrig_vc_registerHandler)(self, _cmd);
+    NBAGCLog(@"VC_MGR registerEventHandler EXIT");
+}
+
+static void NBAGCInstallV7Probes(void) {
+    Class nc = objc_getClass("NSNotificationCenter");
+    if (nc) {
+        NBAGCSwizzleInstanceMethod(nc, "postNotificationName:object:userInfo:", (IMP)nb_trace_nc_post3, &gOrig_nc_post3);
+        NBAGCSwizzleInstanceMethod(nc, "postNotificationName:object:", (IMP)nb_trace_nc_post2, &gOrig_nc_post2);
+        NBAGCSwizzleInstanceMethod(nc, "addObserver:selector:name:object:", (IMP)nb_trace_nc_addObs, &gOrig_nc_addObs);
+        NBAGCSwizzleInstanceMethod(nc, "addObserverForName:object:queue:usingBlock:", (IMP)nb_trace_nc_addObsBlock, &gOrig_nc_addObsBlock);
+    } else {
+        NBAGCLog(@"%s v7 NSNotificationCenter not found", kNBAGCTag);
+    }
+
+    Class gcMgr = objc_getClass("GAMECENTER_MANAGER");
+    if (gcMgr) {
+        NBAGCSwizzleInstanceMethod(gcMgr, "setEventCallback:", (IMP)nb_trace_gc_setEventCallback, &gOrig_gc_setEventCallback);
+        NBAGCSwizzleInstanceMethod(gcMgr, "handleSetupEventCallback:", (IMP)nb_trace_gc_handleSetup, &gOrig_gc_handleSetup);
+        NBAGCSwizzleInstanceMethod(gcMgr, "invokeEventCallback:withData:", (IMP)nb_trace_gc_invoke, &gOrig_gc_invoke);
+        NBAGCSwizzleInstanceMethod(gcMgr, "getUser:fromPlayer:", (IMP)nb_trace_gc_getUser, &gOrig_gc_getUser);
+        NBAGCSwizzleInstanceMethod(gcMgr, "handleAuthenticatePlayer:", (IMP)nb_trace_gc_handleAuthPlayer, &gOrig_gc_handleAuthPlayer);
+    }
+
+    Class vcMgr = objc_getClass("VCONLINE_GAMECENTER_MANAGER");
+    if (vcMgr) {
+        NBAGCSwizzleInstanceMethod(vcMgr, "handleSetupEventCallback:", (IMP)nb_trace_vc_handleSetup, &gOrig_vc_handleSetup);
+        NBAGCSwizzleInstanceMethod(vcMgr, "handleAuthenticatePlayer:", (IMP)nb_trace_vc_handleAuthPlayer, &gOrig_vc_handleAuthPlayer);
+        NBAGCSwizzleInstanceMethod(vcMgr, "handleGenerateIdentity:", (IMP)nb_trace_vc_handleGenIdentity, &gOrig_vc_handleGenIdentity);
+        NBAGCSwizzleInstanceMethod(vcMgr, "getUser:fromPlayer:", (IMP)nb_trace_vc_getUser, &gOrig_vc_getUser);
+        NBAGCSwizzleInstanceMethod(vcMgr, "registerEventHandler", (IMP)nb_trace_vc_registerHandler, &gOrig_vc_registerHandler);
+    }
+}
 
 #pragma mark - 安装
 
@@ -664,7 +906,10 @@ static void NBAGCInstall(void) {
 
         NBAGCTraceExtraGameKit();
 
-        NBAGCLog(@"installed. bundle=%@ (v6: present-block + real GKLocalPlayer guard + GC show* static ret)", [[NSBundle mainBundle] bundleIdentifier]);
+        // v7: 纯诊断探针 —— 通知中心 + GC 事件回调链（只记录，不改行为）
+        NBAGCInstallV7Probes();
+
+        NBAGCLog(@"installed. bundle=%@ (v7: notify/eventcallback probe, no new __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 

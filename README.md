@@ -332,3 +332,33 @@ v6 修复（两层）：
      `fetchItemsForIdentityVerificationSignature:`，兜住不经由假对象的调用路径。
 
 干跑校验：`patched=12 already=0 failed=0`。
+
+## 11. v7：纯诊断轮（不修业务逻辑，只定位 C++ 主用户流程卡点）
+
+v6 真机 trace 已证实：
+- `presentViewController` 只出现过 `VCBoot_MainViewController -> VCBoot_MoviePlayerViewController` 一次；
+- 没有任何 `uialert`、没有 `[BLOCKED GameKit VC]`；
+- 说明「请登录 Game Center 以继续。」不是 UIKit/GameKit 系统框，而是 2K 引擎自绘面板
+  （静态定位到 `VCUSERS::ShowSignInDialog` / `NBAMAINMENU_SWITCHUSER`）。
+
+第二轮静态分析（`NBA2K27_GC弹窗根因定位_第二轮.md`）确认 GC 认证链在 v6 已走通，
+剩余卡点在 C++ 侧 `eventCallback` / 事件数据是否送到。v7 只加 swizzle 探针（不新增
+`__TEXT` 补丁、不改任何返回值），把下面 5 件事写进 `Documents/nbagc_trace.log`：
+
+| 探针 | 观察点 |
+|---|---|
+| `NSNotificationCenter postNotificationName:object:[userInfo:]` | 引擎发出的通知名（`SetupEventCallbackEvent` / `AuthenticatePlayerEvent` / `GenerateIdentity` …）与 userInfo 内容 |
+| `NSNotificationCenter addObserver:selector:name:object:` | 谁在监听哪个通知、selector 是什么（`VCONLINE_GAMECENTER_MANAGER registerEventHandler` 注册 8 个） |
+| `GAMECENTER_MANAGER setEventCallback:` / `handleSetupEventCallback:` | `eventCallback` 是否被装上（`userInfo[@"eventCallback"]` → NSData → 8 字节函数指针） |
+| `GAMECENTER_MANAGER invokeEventCallback:withData:` | 发 `AUTHENTICATED` 时 `eventCallback` 是 SET 还是 nil，data 是什么 |
+| `GAMECENTER_MANAGER / VCONLINE_GAMECENTER_MANAGER getUser:fromPlayer:` | 假 `GKLocalPlayer` 写入 C++ 用户结构的 id/alias 字符串 |
+
+辅助结论（静态）：
+- `VCONLINE_GAMECENTER_MANAGER -handleSetupEventCallback:` 方法体只有一条 `ret`（0x1001AD6D0），是空实现；
+- `GAMECENTER_MANAGER -handleSetupEventCallback:`（0x1029359A0）才是真正从
+  `notification.userInfo[@"eventCallback"]` 取 NSData → 解引用得到回调指针 → `setEventCallback:` 的实现；
+- `GAMECENTER_MANAGER invokeEventCallback:withData:`（0x10293635C）在 `eventCallback == nil` 时直接返回；
+- `VCONLINE_GAMECENTER_MANAGER -handleAuthenticatePlayer:` 在 `[GKLocalPlayer local] isAuthenticated`
+  为真时 post `GenerateIdentity`；`GAMECENTER_MANAGER -handleAuthenticatePlayer:` 调用 `setAuthenticateHandler:`。
+
+未新增静态补丁（`patch_static.py` 仍为 v6 的 12 处）。
