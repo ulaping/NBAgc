@@ -609,9 +609,28 @@ static int NBAGCUnwindFP(uintptr_t pc, uintptr_t fp, uintptr_t lr,
     return n;
 }
 
-// v10c：不依赖 FP 链，直接扫描主线程栈内存。
-// 即使业务函数编译时用了 -fomit-frame-pointer，返回地址仍然保存在栈上。
-// 这能绕过 v10 的 FP 链断裂问题，抓到真正的业务函数地址。
+// v10d：剥离 PAC 签名后判断地址是否落在主二进制 __TEXT。
+// iOS arm64e 的栈上返回地址带 PAC（高位签名），直接比较范围会被过滤掉；
+// 低 36/40/48 位包含真实 VA，逐级掩码尝试即可还原。
+static uintptr_t NBAGCPACStrip(uintptr_t v, uintptr_t textLo, uintptr_t textHi,
+                               uintptr_t slide, int *hit) {
+    static const uint64_t masks[] = {
+        0x0000000FFFFFFFFFULL,  // 36-bit iOS user VA
+        0x000000FFFFFFFFFFULL,  // 40-bit
+        0x0000FFFFFFFFFFFFULL,  // 48-bit
+    };
+    if (v >= textLo && v < textHi) { *hit = 1; return v - slide; }
+    for (int i = 0; i < 3; i++) {
+        uintptr_t c = v & (uintptr_t)masks[i];
+        if (c >= textLo && c < textHi) { *hit = 1; return c - slide; }
+    }
+    *hit = 0;
+    return 0;
+}
+
+// v10c/v10d：不依赖 FP 链，直接扫描主线程栈内存。
+// 即使业务函数编译时用了 -fomit-frame-pointer，返回地址仍然保存在栈上；
+// v10d 增加 PAC 剥离，避免带签名的返回地址被范围过滤掉。
 static int NBAGCScanStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
                           uintptr_t *out, int maxDepth) {
     int n = 0;
@@ -619,8 +638,12 @@ static int NBAGCScanStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
     uintptr_t textLo = 0x100000000 + gNBAGCImageBase;
     uintptr_t textHi = textLo + gNBAGCTextSize;
 
-    if (pc >= textLo && pc < textHi) { out[n++] = pc - gNBAGCImageBase; if (n >= maxDepth) return n; }
-    if (lr >= textLo && lr < textHi) { out[n++] = lr - gNBAGCImageBase; if (n >= maxDepth) return n; }
+    int hit = 0;
+    uintptr_t va = NBAGCPACStrip(pc, textLo, textHi, gNBAGCImageBase, &hit);
+    if (hit) { out[n++] = va; if (n >= maxDepth) return n; }
+    hit = 0;
+    va = NBAGCPACStrip(lr, textLo, textHi, gNBAGCImageBase, &hit);
+    if (hit) { out[n++] = va; if (n >= maxDepth) return n; }
 
     // 从 SP 开始扫 32KB 栈内存。栈上保存所有调用者的返回地址，
     // 即使没有 FP 链也能找到真实业务函数。
@@ -634,8 +657,9 @@ static int NBAGCScanStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
     for (int i = 0; i < words && n < maxDepth; i++) {
         uintptr_t v = 0;
         memcpy(&v, buf + i * 8, 8);
-        if (v < textLo || v >= textHi) continue;
-        uintptr_t va = v - gNBAGCImageBase;
+        hit = 0;
+        va = NBAGCPACStrip(v, textLo, textHi, gNBAGCImageBase, &hit);
+        if (!hit) continue;
         int dup = 0;
         for (int j = 0; j < n; j++) {
             if (out[j] == va) { dup = 1; break; }
@@ -1107,7 +1131,7 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v10c: stack-memory scanner, no FP dependency -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v10d: stack scanner + PAC strip -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
