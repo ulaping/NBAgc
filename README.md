@@ -238,3 +238,36 @@ python NBAGC/repack_no_mac.py "F:\ios.zip\ios\ios\NBA 2K27_ipa_contents" "E:\NBA
 
 日志仍然是 `Documents/nbagc_trace.log`（`UIFileSharingEnabled` 已开，可在「文件」App → NBA 2K27 里直接取出）。
 
+---
+
+## 9. v5：全量打点 + GAMECENTERUTILITY 两个 getter
+
+v4 真机安装后不再闪退，`nbagc_trace.log` 里能看到：
+
+```text
+12:57:36 slide=0x84000 ...            <- v3 遗留（每次启动写一行后即被 codesign 杀）
+13:56:04 installed. bundle=com.2ksports.nba2k26arcadeedition (v4: no runtime __TEXT patch)
+13:56:06 REQ GET https://www.icloud.com   ->  13:56:08 RSP status=200
+```
+
+（`bundle=...2k26...` 是原包里的 iPAStore UltimateFix dylib 把 `bundleIdentifier` 假成了 2K26；IPA 里 Info.plist 实际是 `com.2ksports.nba2k27arcade`。）
+
+v4 的 6 个 ARCADEONLINE getter 让会话校验过了，游戏往前一步后弹出「请登录 Game Center 以继续」，
+而且没有任何 2K 服务器请求。v5 做的事：
+
+1. `NBAGC.m` 里所有 hook 的日志改走 `NBAGCLog`（同时写 `nbagc_trace.log`），包括每条 hook 安装成功/失败、
+   `setAuthenticateHandler` / `doneGameCenterAuthentication:` / `verifyPlayer` / App Attest / 排行榜上报；
+2. 新增 `NBAGCTraceExtraGameKit()`：只打点不改行为，记录 `GKMatchmaker sharedMatchmaker` /
+   `findMatchForRequest:withCompletionHandler:` / `findPlayersForHostedRequest:withCompletionHandler:` /
+   `-[GKMatchmakerViewController initWithMatchRequest:]` / `-[GKGameCenterViewController initWithLeaderboard:playerScope:timeScope:]` /
+   `-[GKPlayer loadPhotoForSize:withCompletionHandler:]`，用来抓到底哪个 GameKit 调用把系统登录弹窗引出来；
+3. `patch_static.py` 的 TARGETS 增加 `__DATA_CONST` 事件表（`0xbc523f0` / `0xbc52480`）里的两个 getter：
+
+| 事件函数 | vm | 补丁 |
+|---|---|---|
+| `GAMECENTERUTILITY_COMPONENT_Event_IsAuthenticatedWithId` | `0x102582ED4` | `mov w0,#1; ret` |
+| `GAMECENTERUTILITY_COMPONENT_Event_IsPlayerPhotoDisabledWithId` | `0x102583604` | `mov w0,#1; ret` |
+
+干跑校验：`patched=8 already=0 failed=0`。
+
+
