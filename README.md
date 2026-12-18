@@ -182,3 +182,25 @@ THEOS=~/theos make            # 产出 .theos/obj/NBAGC.dylib（arm64）
 - Theos：卸载 deb
 - IPA：用注入前的原始 IPA 重装
 - 所有操作只影响副本 IPA，原始 IPA 不动
+
+---
+
+## 7. v3 追加：ARCADEONLINE 会话状态强制 + 网络追踪
+
+背景：GC 绕过生效后，主菜单不再弹 Game Center，但服务器对假身份返回 403，脚本层弹「无法连接服务器」，「离线游玩」按钮无响应。
+
+v3 做的事（`NBAGC.m` 里 `NBAGCForceArcadeOnlineSession`）：
+
+| 事件函数（脚本层可调） | 主二进制地址 (vm) | 补丁 |
+|---|---|---|
+| `ARCADEONLINESERVICE_COMPONENT_Event_IsSessionValidWithId` | `0x10256E3B4` | `mov w0,#1; ret` |
+| `..._HasVerifiedSessionWithId` | `0x10256E7D4` | `mov w0,#1; ret` |
+| `..._IsAppAttestPassedWithId` | `0x10256E4BC` | `mov w0,#1; ret` |
+| `..._IsGameCenterAuthenticatedWithId` | `0x10256E16C` | `mov w0,#1; ret` |
+| `..._IsGameCenterAllowedAgeWithId` | `0x10256E2AC` | `mov w0,#1; ret` |
+| `..._GetIsSessionDisabledWithId` | `0x10256E8DC` | `mov w0,#0; ret` |
+
+- 地址来自 `__DATA_CONST` 里 `{code_ptr, name_str}` 事件表（文件偏移 `0xbc50bc0`–`0xbc50c30`），已核对函数名。
+- 运行时用 `vm_protect(VM_PROT_COPY|WRITE)` 改 `__TEXT` 页，改完 `sys_icache_invalidate` 并恢复 `R|X`。
+- 另 swizzle `-[NSURLSession dataTaskWithRequest:completionHandler:]`，把请求/响应写到 `Documents/nbagc_trace.log`（同时 NSLog）。
+- `repack_no_mac.py` 会在临时副本的 `Info.plist` 补 `UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`，方便在系统「文件」App 里直接拿日志。
