@@ -643,12 +643,19 @@ static NSString *NBAGCBrief(id o) {
     }
 }
 
-// 读 GAMECENTER_MANAGER.eventCallback（KVC 走 getter），只返回 SET/nil 判定用
-static id NBAGCGetEventCallback(id mgr) {
+// 读 GAMECENTER_MANAGER.eventCallback。
+// v8 修正：这是裸 64 位 C 函数指针（getter 只有 ldr x0,[x0,#0x58]; ret），不是 ObjC 对象。
+// 不能走 KVC / 不能让返回值进 ARC 的 id 通道（会把代码地址当对象 retain），一律 void *。
+static void *NBAGCGetEventCallbackRaw(id mgr) {
+    if (!mgr) return NULL;
     @try {
-        return [mgr valueForKey:@"eventCallback"];
+        Class cls = object_getClass(mgr);
+        SEL sel = sel_registerName("eventCallback");
+        IMP imp = class_getMethodImplementation(cls, sel);
+        if (!imp) return NULL;
+        return ((void *(*)(id, SEL))imp)(mgr, sel);
     } @catch (id e) {
-        return nil;
+        return NULL;
     }
 }
 
@@ -670,13 +677,23 @@ static BOOL NBAGCIsNoisyNotification(NSString *name) {
     return NO;
 }
 
+// v8：NC swizzle 与 v7 崩溃无关（根因是探针形参类型），保留它但只落盘游戏/GC 相关通知名，
+// 避免每轮 500+ 行 UIKit/AVFoundation 通知噪声把关键行淹掉。
+static BOOL NBAGCIsGameNotification(NSString *name) {
+    if (name.length == 0) return NO;
+    if ([name rangeOfString:@"Event"].location != NSNotFound) return YES;
+    if ([name rangeOfString:@"GameCenter"].location != NSNotFound) return YES;
+    if ([name rangeOfString:@"Gamecenter"].location != NSNotFound) return YES;
+    return NO;
+}
+
 static IMP gOrig_nc_post3;
 static IMP gOrig_nc_post2;
 static IMP gOrig_nc_addObs;
 static IMP gOrig_nc_addObsBlock;
 
 static void nb_trace_nc_post3(id self, SEL _cmd, NSString *name, id object, id userInfo) {
-    if (!NBAGCIsNoisyNotification(name)) {
+    if (!NBAGCIsNoisyNotification(name) && NBAGCIsGameNotification(name)) {
         NBAGCLog(@"ncPost3 name=%@ obj=%@ userInfo=%@",
                  name ?: @"(nil)", NBAGCClassOf(object), NBAGCBrief(userInfo));
     }
@@ -684,29 +701,33 @@ static void nb_trace_nc_post3(id self, SEL _cmd, NSString *name, id object, id u
 }
 
 static void nb_trace_nc_post2(id self, SEL _cmd, NSString *name, id object) {
-    if (!NBAGCIsNoisyNotification(name)) {
+    if (!NBAGCIsNoisyNotification(name) && NBAGCIsGameNotification(name)) {
         NBAGCLog(@"ncPost2 name=%@ obj=%@", name ?: @"(nil)", NBAGCClassOf(object));
     }
     if (gOrig_nc_post2) ((void (*)(id, SEL, id, id))gOrig_nc_post2)(self, _cmd, name, object);
 }
 
 static void nb_trace_nc_addObs(id self, SEL _cmd, id observer, SEL sel, NSString *name, id object) {
-    NBAGCLog(@"ncAddObserver observer=%@ sel=%@ name=%@ obj=%@",
-             NBAGCClassOf(observer), sel ? NSStringFromSelector(sel) : @"(null)",
-             name ?: @"(nil)", NBAGCClassOf(object));
+    if (NBAGCIsGameNotification(name)) {
+        NBAGCLog(@"ncAddObserver observer=%@ sel=%@ name=%@ obj=%@",
+                 NBAGCClassOf(observer), sel ? NSStringFromSelector(sel) : @"(null)",
+                 name ?: @"(nil)", NBAGCClassOf(object));
+    }
     if (gOrig_nc_addObs) ((void (*)(id, SEL, id, SEL, id, id))gOrig_nc_addObs)(self, _cmd, observer, sel, name, object);
 }
 
 static id nb_trace_nc_addObsBlock(id self, SEL _cmd, NSString *name, id object, id queue, id block) {
-    NBAGCLog(@"ncAddObserverBlock name=%@ obj=%@ queue=%@ block=%p",
-             name ?: @"(nil)", NBAGCClassOf(object), NBAGCClassOf(queue), (__bridge void *)block);
+    if (NBAGCIsGameNotification(name)) {
+        NBAGCLog(@"ncAddObserverBlock name=%@ obj=%@ queue=%@ block=%p",
+                 name ?: @"(nil)", NBAGCClassOf(object), NBAGCClassOf(queue), (__bridge void *)block);
+    }
     if (gOrig_nc_addObsBlock) {
         return ((id (*)(id, SEL, id, id, id, id))gOrig_nc_addObsBlock)(self, _cmd, name, object, queue, block);
     }
     return nil;
 }
 
-#pragma mark v7: GAMECENTER_MANAGER 事件回调探针
+#pragma mark v7/v8: GAMECENTER_MANAGER 事件回调探针
 
 static IMP gOrig_gc_setEventCallback;
 static IMP gOrig_gc_handleSetup;
@@ -714,24 +735,28 @@ static IMP gOrig_gc_invoke;
 static IMP gOrig_gc_getUser;
 static IMP gOrig_gc_handleAuthPlayer;
 
-static void nb_trace_gc_setEventCallback(id self, SEL _cmd, id cb) {
-    NBAGCLog(@"GC_MGR setEventCallback: cb=%p (%@)", (__bridge void *)cb, cb ? @"SET" : @"nil");
-    if (gOrig_gc_setEventCallback) ((void (*)(id, SEL, id))gOrig_gc_setEventCallback)(self, _cmd, cb);
+// v8 修正：setEventCallback: 原实现只有 `str x2,[x0,#0x58]; ret`，参数是裸函数指针不是对象。
+// v7 写成 `id cb` 导致 ARC 入口自动 objc_retain(cb) → 把代码地址当对象读 isa → SIGSEGV（3 份 .ips 已证实）。
+static void nb_trace_gc_setEventCallback(id self, SEL _cmd, void *cb) {
+    NBAGCLog(@"GC_MGR setEventCallback: cb=%p (%@)", cb, cb ? @"SET" : @"nil");
+    if (gOrig_gc_setEventCallback) ((void (*)(id, SEL, void *))gOrig_gc_setEventCallback)(self, _cmd, cb);
 }
 
 static void nb_trace_gc_handleSetup(id self, SEL _cmd, id note) {
-    NBAGCLog(@"GC_MGR handleSetupEventCallback: ENTER note=%@ cbBefore=%@",
-             NBAGCBrief(note), NBAGCGetEventCallback(self) ? @"SET" : @"nil");
+    void *before = NBAGCGetEventCallbackRaw(self);
+    NBAGCLog(@"GC_MGR handleSetupEventCallback: ENTER note=%@ cbBefore=%p", NBAGCBrief(note), before);
     if (gOrig_gc_handleSetup) ((void (*)(id, SEL, id))gOrig_gc_handleSetup)(self, _cmd, note);
-    NBAGCLog(@"GC_MGR handleSetupEventCallback: EXIT cbAfter=%@",
-             NBAGCGetEventCallback(self) ? @"SET" : @"nil");
+    void *after = NBAGCGetEventCallbackRaw(self);
+    NBAGCLog(@"GC_MGR handleSetupEventCallback: EXIT cbAfter=%p", after);
 }
 
-static void nb_trace_gc_invoke(id self, SEL _cmd, id name, id data) {
-    id cb = NBAGCGetEventCallback(self);
-    NBAGCLog(@"GC_MGR invokeEventCallback name=%@ data=%@ cb=%@",
-             NBAGCBrief(name), NBAGCBrief(data), cb ? @"SET" : @"nil");
-    if (gOrig_gc_invoke) ((void (*)(id, SEL, id, id))gOrig_gc_invoke)(self, _cmd, name, data);
+// v8 修正：原实现 `br x2` 直接调 eventCallback(name, data)，name 是 C 字符串（"AUTHENTICATED"），
+// data 是栈上 C 结构指针；两者都不是 ObjC 对象，形参必须 void*/const char*。
+static void nb_trace_gc_invoke(id self, SEL _cmd, const char *name, void *data) {
+    void *cb = NBAGCGetEventCallbackRaw(self);
+    NBAGCLog(@"GC_MGR invokeEventCallback name=%s data=%p cb=%p",
+             name ?: "(null)", data, cb);
+    if (gOrig_gc_invoke) ((void (*)(id, SEL, const char *, void *))gOrig_gc_invoke)(self, _cmd, name, data);
 }
 
 static void nb_trace_gc_getUser(id self, SEL _cmd, void *buf, id player) {
@@ -788,7 +813,7 @@ static void NBAGCInstallV7Probes(void) {
         NBAGCSwizzleInstanceMethod(nc, "addObserver:selector:name:object:", (IMP)nb_trace_nc_addObs, &gOrig_nc_addObs);
         NBAGCSwizzleInstanceMethod(nc, "addObserverForName:object:queue:usingBlock:", (IMP)nb_trace_nc_addObsBlock, &gOrig_nc_addObsBlock);
     } else {
-        NBAGCLog(@"%s v7 NSNotificationCenter not found", kNBAGCTag);
+        NBAGCLog(@"%s NSNotificationCenter not found", kNBAGCTag);
     }
 
     Class gcMgr = objc_getClass("GAMECENTER_MANAGER");
@@ -906,10 +931,10 @@ static void NBAGCInstall(void) {
 
         NBAGCTraceExtraGameKit();
 
-        // v7: 纯诊断探针 —— 通知中心 + GC 事件回调链（只记录，不改行为）
+        // v7: 诊断探针 —— 通知中心 + GC 事件回调链（v8 修正了裸指针形参：setEventCallback:/invokeEventCallback:withData:/读 eventCallback 全部 void*，NC 只记游戏相关通知名）
         NBAGCInstallV7Probes();
 
-        NBAGCLog(@"installed. bundle=%@ (v7: notify/eventcallback probe, no new __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v8: probes void*-typed, filtered NC, no new __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 

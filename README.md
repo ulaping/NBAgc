@@ -362,3 +362,26 @@ v6 真机 trace 已证实：
   为真时 post `GenerateIdentity`；`GAMECENTER_MANAGER -handleAuthenticatePlayer:` 调用 `setAuthenticateHandler:`。
 
 未新增静态补丁（`patch_static.py` 仍为 v6 的 12 处）。
+
+
+## 12. v8：修正 v7 探针的裸指针形参（真实设备 .ips 定论）
+
+v7 真机闪退已用 3 份 `.ips` 定位（`NBA2K27_v7闪退分析.md`）：
+- 主线程 `EXC_BAD_ACCESS / SIGSEGV @0x7f8a9bb7018`，顶帧 `objc_retain` ← `nb_trace_gc_setEventCallback+44`
+  ← `-[GAMECENTER_MANAGER init]+0x68` ← 单例访问函数 `0x10293836c`；
+- `-[GAMECENTER_MANAGER setEventCallback:]`（0x102938224）原实现只有 `str x2,[x0,#0x58]; ret`，
+  参数是**裸 64 位 C 函数指针**（init 传 `0x10293af04`），不是 ObjC 对象；
+- `invokeEventCallback:withData:`（0x10293635c）`br x2` 直接调用它：`name` 是 C 字符串
+  （`"AUTHENTICATED"` @0x1045e9e37），`data` 是栈上 C 结构；
+- v7 把形参写成 `id`，ARC 在函数入口自动 `objc_retain(cb)` → 把代码地址当对象读 isa → 崩。
+
+v8 改动（只改探针签名/落盘过滤，不改业务行为、不新增 `__TEXT` 补丁）：
+- `nb_trace_gc_setEventCallback` 形参 `id cb` → `void *cb`；
+- `nb_trace_gc_invoke` 形参 `id name, id data` → `const char *name, void *data`，日志改 `%s` + `%p`；
+- 新增 `NBAGCGetEventCallbackRaw()`：用 `class_getMethodImplementation` 调 `eventCallback` getter，
+  返回 `void *`（不再用 `valueForKey:`，不进 ARC 的 `id` 通道）；
+- `handleSetupEventCallback:` 探针打印 `cbBefore=%p / cbAfter=%p`（初始默认回调 `0x10293af04`）；
+- `NSNotificationCenter` swizzle 保留，但 `post/addObserver/addObserverBlock` 只落盘名字含
+  `Event` / `GameCenter` 的通知（v7 每轮 500+ 行系统通知噪声）；
+- 其余探针（`handleSetupEventCallback:` / `handleAuthenticatePlayer:` 的 `note` 是 NSNotification 对象；
+  `getUser:fromPlayer:` 的 `buf` 已是 `void *`、`player` 是真对象）已复核安全。
