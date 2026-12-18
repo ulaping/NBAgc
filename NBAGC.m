@@ -31,10 +31,23 @@
 #include <mach/thread_act.h>
 #include <mach/vm_map.h>
 #include <mach-o/dyld.h>
-#include <arm/thread_status.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
+
+// 自包含定义 ARM64 thread state，避开 iOS SDK 私有头路径差异。
+// 标准 AAPCS64 布局：x0..x28 (29*8=232) + fp(x29) + lr(x30) + sp + pc + cpsr + pad。
+typedef struct {
+    uint64_t __x[29];
+    uint64_t __fp;
+    uint64_t __lr;
+    uint64_t __sp;
+    uint64_t __pc;
+    uint32_t __cpsr;
+    uint32_t __pad;
+} nb_arm_thread_state64_t;
+#define NB_ARM_THREAD_STATE64 6          // ARM_THREAD_STATE64 flavor
+#define NB_ARM_THREAD_STATE64_COUNT ((mach_msg_type_number_t)(sizeof(nb_arm_thread_state64_t)/sizeof(uint32_t)))
 
 static const char *kNBAGCTag = "[NBAGC]";
 
@@ -606,9 +619,9 @@ static void *NBAGCSampleThread(void *arg) {
         if (thread_suspend(gNBAGCMainThread) != KERN_SUCCESS) continue;
 
         uintptr_t pc = 0, fp = 0, lr = 0;
-        arm_thread_state64_t state;
-        mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
-        kern_return_t kr = thread_get_state(gNBAGCMainThread, ARM_THREAD_STATE64,
+        nb_arm_thread_state64_t state;
+        mach_msg_type_number_t count = NB_ARM_THREAD_STATE64_COUNT;
+        kern_return_t kr = thread_get_state(gNBAGCMainThread, NB_ARM_THREAD_STATE64,
                                             (thread_state_t)&state, &count);
         if (kr == KERN_SUCCESS) {
             pc = (uintptr_t)state.__pc;
