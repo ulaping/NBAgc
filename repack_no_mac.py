@@ -124,9 +124,9 @@ def main():
         print("[!] add_loadcmd failed")
         return 1
 
-    # v4：静态改写 ARCADEONLINE 6 个会话状态 getter（运行时不碰 __TEXT，避开 codesign Invalid Page）
+    # 打包期静态补丁：8 个状态 getter + 4 个 GC 展示入口（运行时不碰 __TEXT，避开 codesign Invalid Page）
     if not args.no_static_patch:
-        print("[*] 静态补丁 6 个 ARCADEONLINE 会话状态 getter ...", flush=True)
+        print("[*] 静态补丁（ARCADEONLINE/GCU getter + GC show* 展示入口）...", flush=True)
         rc2 = patch_static.apply(exe_path, show=True)
         if rc2 != 0:
             print("[!] patch_static failed")

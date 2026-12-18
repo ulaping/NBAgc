@@ -270,4 +270,65 @@ v4 的 6 个 ARCADEONLINE getter 让会话校验过了，游戏往前一步后�
 
 干跑校验：`patched=8 already=0 failed=0`。
 
+---
 
+## 10. v6：定位到真正弹登录框的四个 ObjC 方法并静态 ret
+
+v5 真机反馈：主页「辉煌生涯」「联盟模式」、快速比赛里的「多人游戏」「了解…」会弹系统 Game Center 登录框，
+其余部分模式可玩。v5 trace 里 `gktrace` 一行都没有，说明 v5 打点的
+`GKGameCenterViewController initWithLeaderboard:playerScope:timeScope:` 根本不存在于当前系统。
+
+v6 改用 ObjC 类方法表定位：直接解码 `__objc_classlist` 里
+`GAMECENTER_MANAGER` / `VCONLINE_GAMECENTER_MANAGER` 的相对方法列表（selref 间接名），
+找到 `showDashboardView`、`showLeaderboardView:`、`showMatchmakerView:` 的 IMP，再反汇编确认：
+
+```text
+-[GAMECENTER_MANAGER showDashboardView]            0x1029343A8
+  [GKLocalPlayer.localPlayer isAuthenticated] == YES
+  -> [self currentGameCenterViewController] == nil
+  -> vc = [[GKGameCenterViewController alloc] initWithState:-1]   （旧系统走 init + setViewState:）
+  -> [self setCurrentGameCenterViewController:vc]
+  -> [vc setGameCenterDelegate:self]
+  -> [[self parentViewController] presentViewController:vc animated:YES completion:nil]
+
+-[VCONLINE_GAMECENTER_MANAGER showDashboardView]   0x1001AC15C
+  [GKLocalPlayer.local isAuthenticated] == YES
+  -> [[GKGameCenterViewController alloc] init] + setViewState:4 + setModalInPresentation:YES
+  -> setGameCenterDelegate:self -> [parentViewController presentViewController:...]
+
+-[GAMECENTER_MANAGER showLeaderboardView:]         0x102934844
+  -> [[GKGameCenterViewController alloc] initWithLeaderboardID:playerScope:timeScope:]
+  -> setLeaderboardIdentifier: -> present
+
+-[GAMECENTER_MANAGER showMatchmakerView:]          0x1029363B4
+  -> dismiss 旧 currentMatchmakerViewController -> set 新 VC -> present
+```
+
+这几个方法都是在 `isAuthenticated == YES` 之后才继续——正是我们的假 `GKLocalPlayer`
+让它们走到了 `presentViewController`；设备并没有真正登录 Game Center，
+`GKGameCenterViewController` 一被 present，系统就显示「Sign in to Game Center」。
+这就是那四个入口弹窗的直接来源，不是网络层、不是 entitlement、也不是资源包。
+
+v6 修复（两层）：
+
+1. `patch_static.py` 增加 4 个 void 方法 → 开头单条 `ret`：
+
+| 方法 | vm | 补丁 |
+|---|---|---|
+| `-[GAMECENTER_MANAGER showDashboardView]` | `0x1029343A8` | `ret` |
+| `-[VCONLINE_GAMECENTER_MANAGER showDashboardView]` | `0x1001AC15C` | `ret` |
+| `-[GAMECENTER_MANAGER showLeaderboardView:]` | `0x102934844` | `ret` |
+| `-[GAMECENTER_MANAGER showMatchmakerView:]` | `0x1029363B4` | `ret` |
+
+   仍是打包期静态改写，运行时绝不碰 `__TEXT`，不会触发 `CODESIGNING Invalid Page`。
+
+2. `NBAGC.m` 运行时兜底（只做 ObjC swizzle，不改代码页）：
+   - swizzle `-[UIViewController presentViewController:animated:completion:]`：
+     任何 bundle 属于 `GameKit.framework` / `GameCenterUI` / `GameCenterFoundation`
+     或类名是 `GKGameCenterViewController` / `GKMatchmakerViewController` 等的 VC，直接丢弃并写 trace `[BLOCKED GameKit VC]`；
+   - swizzle `+[UIAlertController alertControllerWithTitle:message:preferredStyle:]`：
+     记录所有原生弹窗的 title/message，便于确认剩下的提示到底是谁弹的；
+   - swizzle 真实 `GKLocalPlayer` 实例的 `isAuthenticated` / `setAuthenticateHandler:` /
+     `fetchItemsForIdentityVerificationSignature:`，兜住不经由假对象的调用路径。
+
+干跑校验：`patched=12 already=0 failed=0`。

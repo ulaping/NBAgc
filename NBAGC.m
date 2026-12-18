@@ -378,6 +378,101 @@ static void NBAGCTraceExtraGameKit(void) {
     }
 }
 
+#pragma mark - v6：拦截 GameKit 界面展示 + UIAlert 记录 + 真实 GKLocalPlayer 实例兜底
+
+// 根因（静态反汇编已确认）：
+//   -[GAMECENTER_MANAGER showDashboardView]              @ 0x1029343A8
+//   -[VCONLINE_GAMECENTER_MANAGER showDashboardView]     @ 0x1001AC15C
+//   -[GAMECENTER_MANAGER showLeaderboardView:]           @ 0x102934844
+//   -[GAMECENTER_MANAGER showMatchmakerView:]            @ 0x1029363B4
+// 这四个方法都会 alloc 一个 GKGameCenterViewController 并
+// [parentViewController presentViewController:animated:completion:]。
+// 其中 showDashboardView 只在 [GKLocalPlayer.localPlayer isAuthenticated] == YES 时继续 ——
+// 正是我们的假 GKLocalPlayer 让它走到了 present，而设备实际上并没有登录 Game Center，
+// 于是系统弹出「Sign in to Game Center」登录框。
+// 主侧修复：patch_static.py 把上面四个 void 方法开头改成单条 `ret`。
+// 这里再加一层运行时兜底：任何来自 GameKit / GameCenterUI 的 VC 都不允许被 present。
+
+static IMP gOrig_presentVC;
+static IMP gOrig_alertFactory_factory;
+
+static BOOL NBAGCIsGameKitVC(UIViewController *vc) {
+    if (!vc) return NO;
+    NSString *cls = NSStringFromClass([vc class]);
+    if ([cls isEqualToString:@"GKGameCenterViewController"] ||
+        [cls isEqualToString:@"GKMatchmakerViewController"] ||
+        [cls isEqualToString:@"GKTurnBasedMatchmakerViewController"] ||
+        [cls isEqualToString:@"GKFriendRequestComposeViewController"] ||
+        [cls isEqualToString:@"GKChallengeComposeViewController"] ||
+        [cls isEqualToString:@"GKHostedAuthenticateViewController"]) {
+        return YES;
+    }
+    NSBundle *b = [NSBundle bundleForClass:[vc class]];
+    NSString *path = b.bundlePath ?: @"";
+    if ([path rangeOfString:@"GameKit.framework"].location != NSNotFound ||
+        [path rangeOfString:@"GameCenterUI"].location != NSNotFound ||
+        [path rangeOfString:@"GameCenterFoundation"].location != NSNotFound) {
+        return YES;
+    }
+    return NO;
+}
+
+static void nb_hook_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+    NSString *cls = NSStringFromClass([vc class]);
+    BOOL block = NBAGCIsGameKitVC(vc);
+    NBAGCLog(@"uipresent %@ -> %@ animated=%d%s",
+             NSStringFromClass([self class]), cls ?: @"(nil)", animated,
+             block ? " [BLOCKED GameKit VC]" : "");
+    if (block) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+        return;
+    }
+    if (gOrig_presentVC) {
+        ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))gOrig_presentVC)(
+            self, _cmd, vc, animated, completion);
+    }
+}
+
+// 记录所有原生 UIAlertController 的标题/正文：若弹窗其实来自游戏自己的 alert，
+// trace 里会直接出现 title/message，下一轮就不用再猜。
+static id nb_hook_alertFactory(id self, SEL _cmd, NSString *title, NSString *message, long style) {
+    NBAGCLog(@"uialert title=%@ message=%@ style=%ld", title, message, style);
+    if (gOrig_alertFactory_factory) {
+        return ((id (*)(id, SEL, NSString *, NSString *, long))gOrig_alertFactory_factory)(
+            self, _cmd, title, message, style);
+    }
+    return nil;
+}
+
+// 兜底：万一游戏拿到的是“真实” GKLocalPlayer 实例（不是我们的假对象），也按已认证处理。
+static IMP gOrig_real_isAuthenticated;
+static IMP gOrig_real_setAuthHandler;
+static IMP gOrig_real_fetchItems;
+
+static BOOL nb_real_isAuthenticated(id self, SEL _cmd) {
+    return YES;
+}
+
+static void nb_real_setAuthenticateHandler(id self, SEL _cmd, id handler) {
+    NBAGCLog(@"real GKLocalPlayer -setAuthenticateHandler: intercepted -> handler(nil,nil)");
+    if (!handler) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ((void (^)(id, id))handler)(nil, nil);
+    });
+}
+
+static void nb_real_fetchItems(id self, SEL _cmd, id completion) {
+    NBAGCLog(@"real GKLocalPlayer -fetchItemsForIdentityVerificationSignature: intercepted -> fake success");
+    if (!completion) return;
+    NSURL *url = [NSURL URLWithString:@"https://static.gc.apple.com/public-key/2"];
+    NSData *sig = [NSMutableData dataWithLength:256];
+    NSData *salt = [NSMutableData dataWithLength:8];
+    uint64_t ts = (uint64_t)[[NSDate date] timeIntervalSince1970];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ((void (^)(id, id, id, uint64_t, id))completion)(url, sig, salt, ts, nil);
+    });
+}
+
 #pragma mark - v4：网络追踪（Documents/nbagc_trace.log）
 
 // v3 曾在运行时改主二进制 __TEXT 代码页（vm_protect + memcpy），
@@ -515,9 +610,21 @@ static void NBAGCInstall(void) {
         if (gkLocal) {
             NBAGCSwizzleClassMethod(gkLocal, "localPlayer", (IMP)nb_hook_localPlayer, (IMP *)&gOrig_localPlayer);
             NBAGCSwizzleClassMethod(gkLocal, "local", (IMP)nb_hook_local, (IMP *)&gOrig_local);
+            // v6: 真实实例兜底
+            NBAGCSwizzleInstanceMethod(gkLocal, "isAuthenticated", (IMP)nb_real_isAuthenticated, &gOrig_real_isAuthenticated);
+            NBAGCSwizzleInstanceMethod(gkLocal, "setAuthenticateHandler:", (IMP)nb_real_setAuthenticateHandler, &gOrig_real_setAuthHandler);
+            NBAGCSwizzleInstanceMethod(gkLocal, "fetchItemsForIdentityVerificationSignature:", (IMP)nb_real_fetchItems, &gOrig_real_fetchItems);
         } else {
             NBAGCLog(@"%s GKLocalPlayer not found (GameKit not loaded?)", kNBAGCTag);
         }
+
+        // v6: 拦截所有 GameKit 界面展示 + 记录原生 UIAlert
+        Class uivc = objc_getClass("UIViewController");
+        NBAGCSwizzleInstanceMethod(uivc, "presentViewController:animated:completion:",
+                                   (IMP)nb_hook_presentVC, &gOrig_presentVC);
+        Class alertC = objc_getClass("UIAlertController");
+        NBAGCSwizzleClassMethod(alertC, "alertControllerWithTitle:message:preferredStyle:",
+                                (IMP)nb_hook_alertFactory, &gOrig_alertFactory_factory);
 
         // 主二进制内的两个 Game Center 管理类
         Class gcMgr = objc_getClass("GAMECENTER_MANAGER");
@@ -557,7 +664,7 @@ static void NBAGCInstall(void) {
 
         NBAGCTraceExtraGameKit();
 
-        NBAGCLog(@"installed. bundle=%@ (v5: trace hooks, no runtime __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v6: present-block + real GKLocalPlayer guard + GC show* static ret)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
