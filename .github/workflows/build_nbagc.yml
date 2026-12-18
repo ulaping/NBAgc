@@ -8,6 +8,8 @@ name: build-nbagc
 # 注意：成品 IPA 约 1.6~1.7 GB，上传 artifact 较慢；仓库为 public 时 Actions 不扣分钟数。
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       ipa_url:
