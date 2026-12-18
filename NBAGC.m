@@ -566,6 +566,22 @@ static uintptr_t gNBAGCTextSize = 0xb924000;
 static char gNBAGCStackPath[1024];
 static volatile int gNBAGCSampling = 0;
 
+// v12：触摸触发高速采样窗口 + 采样健康计数（每 5s 写一行到 trace，验证扫描器是否真的在工作）
+static volatile int gNBAGCBurst = 0;
+static volatile int gNBAGCStatRounds = 0;
+static volatile int gNBAGCStatWrites = 0;
+static volatile int gNBAGCStatReadFail = 0;
+static IMP gOrig_sendEvent = NULL;
+
+static void nb_touch_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (event && event.type == UIEventTypeTouches) {
+        NSSet *touches = [event allTouches];
+        gNBAGCBurst = 150;   // 150 轮 × 2ms ≈ 300ms 高速采样
+        NBAGCLog(@"TOUCH sendEvent touches=%lu -> burst 300ms", (unsigned long)touches.count);
+    }
+    if (gOrig_sendEvent) ((void (*)(id, SEL, UIEvent *))gOrig_sendEvent)(self, _cmd, event);
+}
+
 static void NBAGCStackInit(void) {
     gNBAGCMainThread = mach_thread_self();  // constructor 在主线程执行 → 拿到主线程 port
     gNBAGCImageBase = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
@@ -646,9 +662,16 @@ static int NBAGCScanThreadStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
     enum { STACK_SCAN_BYTES = 32768 };
     uint8_t buf[STACK_SCAN_BYTES];
     vm_size_t outSz = 0;
-    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)sp,
-                                         sizeof(buf), (vm_address_t)buf, &outSz);
-    if (kr != KERN_SUCCESS || outSz < 16) return n;
+    kern_return_t kr = KERN_FAILURE;
+    // v12：v11 日志里大量样本只有 pc/lr 两帧 —— sp 靠近线程栈顶时 [sp, sp+32K)
+    // 跨界导致整块 vm_read 失败。这里逐级减半重试，取栈顶以下最大的可读区间。
+    for (vm_size_t want = sizeof(buf); want >= 512; want >>= 1) {
+        kr = vm_read_overwrite(mach_task_self(), (vm_address_t)sp,
+                               want, (vm_address_t)buf, &outSz);
+        if (kr == KERN_SUCCESS && outSz >= 16) break;
+        outSz = 0;
+    }
+    if (kr != KERN_SUCCESS || outSz < 16) { gNBAGCStatReadFail++; return n; }
     int words = (int)(outSz / 8);
     for (int i = 0; i < words && n < maxDepth; i++) {
         uintptr_t v = 0;
@@ -674,7 +697,7 @@ static int NBAGCScanThreadStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
 static void *NBAGCSampleThread(void *arg) {
     (void)arg;
     mach_port_t selfPort = mach_thread_self();
-    uintptr_t frames[32];
+    uintptr_t frames[64];
     uintptr_t codeLo = 0x100000000 + gNBAGCImageBase + kNBAGCCodeLoOff;
     uintptr_t codeHi = codeLo + kNBAGCCodeSize;
 
@@ -689,14 +712,22 @@ static void *NBAGCSampleThread(void *arg) {
         if (pf) { fseek(pf, 0, SEEK_END); logBytes = ftell(pf); fclose(pf); }
     }
     int stopped = 0;
+    time_t lastStatSec = 0;
 
     while (gNBAGCSampling && !stopped) {
-        usleep(10000);  // 10ms 一轮
+        int burst = gNBAGCBurst;
+        if (burst > 0) {
+            gNBAGCBurst = burst - 1;
+            usleep(2000);   // 触摸后 300ms 内 2ms 一轮
+        } else {
+            usleep(10000);  // 平时 10ms 一轮
+        }
         if (!gNBAGCStackPath[0]) break;
 
         thread_act_array_t threads = NULL;
         mach_msg_type_number_t nth = 0;
         if (task_threads(mach_task_self(), &threads, &nth) != KERN_SUCCESS) continue;
+        gNBAGCStatRounds++;
 
         for (mach_msg_type_number_t ti = 0; ti < nth && !stopped; ti++) {
             mach_port_t th = threads[ti];
@@ -710,7 +741,7 @@ static void *NBAGCSampleThread(void *arg) {
                                  (thread_state_t)&state, &count) == KERN_SUCCESS) {
                 n = NBAGCScanThreadStack((uintptr_t)state.__pc, (uintptr_t)state.__sp,
                                          (uintptr_t)state.__lr, codeLo, codeHi,
-                                         frames, 32);
+                                         frames, 64);
             }
             thread_resume(th);
             if (n <= 0) continue;
@@ -735,6 +766,7 @@ static void *NBAGCSampleThread(void *arg) {
                 for (int i = 0; i < n; i++) fprintf(sf, " %016lx", (unsigned long)frames[i]);
                 fputc('\n', sf);
                 fclose(sf);
+                gNBAGCStatWrites++;
                 logBytes += 40 + n * 17;
                 if (logBytes > 24 * 1024 * 1024) stopped = 1;
             }
@@ -747,26 +779,50 @@ static void *NBAGCSampleThread(void *arg) {
             vm_deallocate(mach_task_self(), (vm_address_t)threads,
                           nth * sizeof(thread_act_t));
         }
+
+        // 健康计数：每 5 秒写一行到 trace。如果 readfail 一直涨、writes 不涨，
+        // 说明采样器没在工作 —— 不再出现"跑完却不知道为什么"的情况。
+        time_t now = time(NULL);
+        if (now != lastStatSec) {
+            lastStatSec = now;
+            if ((now % 5) == 0) {
+                NBAGCLog(@"%s v12 sampler stats: rounds=%d writes=%d readfail=%d burst_left=%d",
+                         kNBAGCTag, gNBAGCStatRounds, gNBAGCStatWrites,
+                         gNBAGCStatReadFail, gNBAGCBurst);
+            }
+        }
     }
-    if (stopped) NBAGCLog(@"%s v11 sampler: stack log hit 24MB cap, stopped", kNBAGCTag);
+    if (stopped) NBAGCLog(@"%s v12 sampler: stack log hit 24MB cap, stopped", kNBAGCTag);
     return NULL;
 }
 
 static void NBAGCInstallV10Sampler(void) {
     NBAGCStackInit();
     if (!gNBAGCStackPath[0]) {
-        NBAGCLog(@"%s v11 sampler: no Documents path, skip", kNBAGCTag);
+        NBAGCLog(@"%s v12 sampler: no Documents path, skip", kNBAGCTag);
         return;
     }
     gNBAGCSampling = 1;
+    gNBAGCStatRounds = 0;
+    gNBAGCStatWrites = 0;
+    gNBAGCStatReadFail = 0;
     pthread_t th;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     int rc = pthread_create(&th, &attr, NBAGCSampleThread, NULL);
     pthread_attr_destroy(&attr);
-    NBAGCLog(@"%s v11 all-thread sampler STARTED rc=%d base=%#lx path=%s",
+    NBAGCLog(@"%s v12 all-thread sampler STARTED rc=%d base=%#lx path=%s",
              kNBAGCTag, rc, (unsigned long)gNBAGCImageBase, gNBAGCStackPath);
+
+    // v12：触摸锚点 —— swizzle -[UIApplication sendEvent:]，记录每次触摸时间并触发高速采样
+    Class appCls = objc_getClass("UIApplication");
+    if (appCls) {
+        NBAGCSwizzleInstanceMethod(appCls, "sendEvent:", (IMP)nb_touch_sendEvent, &gOrig_sendEvent);
+        NBAGCLog(@"%s v12 UIApplication sendEvent: swizzled orig=%p", kNBAGCTag, gOrig_sendEvent);
+    } else {
+        NBAGCLog(@"%s v12 UIApplication class not found", kNBAGCTag);
+    }
 }
 
 #pragma mark NSURLSession 追踪
@@ -1176,7 +1232,7 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v11: all-thread stack scanner -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v12: all-thread scanner + clamped stack read + touch burst -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
