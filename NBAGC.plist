@@ -1,0 +1,7 @@
+{
+    Filter = {
+        Bundles = (
+            "com.2ksports.nba2k27arcade"
+        );
+    };
+}

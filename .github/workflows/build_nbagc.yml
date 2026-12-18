@@ -1,0 +1,60 @@
+name: build-nbagc
+
+# 没有 Mac 的做法：把 NBAGC 目录推成一个 GitHub 仓库（public 免费额度即可），
+# 在 Actions 页面手动 Run workflow：
+#   - ipa_url 留空   -> 只产出 out/NBAGC.dylib（artifact: NBAGC-dylib）
+#   - ipa_url 填直链 -> 额外产出注入+重签后的成品 IPA（artifact: out_name）
+# ipa_url 可以指向 GitHub Release 附件 / 任何 curl 能直接下载的直链。
+# 注意：成品 IPA 约 1.6~1.7 GB，上传 artifact 较慢；仓库为 public 时 Actions 不扣分钟数。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "原始解密 IPA 直链（可留空，仅编译 dylib）"
+        required: false
+        default: ""
+      out_name:
+        description: "输出 IPA 文件名（不含 .ipa）"
+        required: false
+        default: "NBA2K27_NBAGC"
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build NBAGC.dylib (arm64 + arm64e)
+        run: |
+          chmod +x build_clang.sh inject_ipa.sh
+          ./build_clang.sh
+          ls -l out/
+
+      - name: Upload NBAGC.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: NBAGC-dylib
+          path: out/NBAGC.dylib
+
+      - name: Download input IPA
+        if: ${{ inputs.ipa_url != '' }}
+        run: |
+          curl -fL --retry 3 --retry-delay 5 -o out/input.ipa "${{ inputs.ipa_url }}"
+          ls -lh out/input.ipa
+
+      - name: Inject dylib and re-sign IPA
+        if: ${{ inputs.ipa_url != '' }}
+        run: |
+          ./inject_ipa.sh out/input.ipa "$PWD/out/${{ inputs.out_name }}.ipa"
+          ls -lh "out/${{ inputs.out_name }}.ipa"
+
+      - name: Upload injected IPA
+        if: ${{ inputs.ipa_url != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.out_name }}
+          path: out/${{ inputs.out_name }}.ipa
+          compression-level: 0

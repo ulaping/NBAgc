@@ -1,0 +1,182 @@
+# NBAGC —— NBA 2K27 Arcade Edition Game Center 全量客户端绕过
+
+目标：`com.2ksports.nba2k27arcade`（iOS 17.0+，arm64，主二进制 `cryptid=0` 已解密）
+作用：把 Game Center 认证/身份签名/本地验签/App Attest/上报全部在客户端短路，游戏侧看到“已认证玩家 + 合法签名五元组”。
+
+---
+
+## 1. 目录
+
+| 文件 | 说明 |
+|---|---|
+| `NBAGC.m` | 全部 hook 实现（ObjC runtime `method_setImplementation`） |
+| `Makefile` | Theos tweak 构建 |
+| `NBAGC.plist` | Theos filter，绑定 `com.2ksports.nba2k27arcade` |
+| `build_clang.sh` | macOS 下不依赖 Theos 直编 `out/NBAGC.dylib`（arm64 + arm64e） |
+| `inject_ipa.sh` | 注入 dylib 到 IPA + 提取原 entitlement + 重签 + 打包（macOS，含 `add_loadcmd.py` 回退） |
+| `add_loadcmd.py` | 纯 Python Mach-O LC_LOAD_DYLIB 注入器（无第三方依赖，Windows 实测通过） |
+| `repack_no_mac.py` | 纯 Python 在 Windows 直接注入 dylib + 重打 IPA（不重签，供 TrollStore/Sideloadly 用） |
+| `.github/workflows/build_nbagc.yml` | GitHub Actions macOS 云编译 + 云注入，零本机工具出成品 IPA |
+
+---
+
+## 2. Hook 清单（对照主二进制反汇编）
+
+| # | 类 / 方法 | 原实现地址 (vm) | 处理 |
+|---|---|---|---|
+| 1 | `+[GKLocalPlayer localPlayer]` | GameKit | 返回 `NBAGCFakeLocalPlayer.shared` |
+| 2 | `+[GKLocalPlayer local]` | GameKit（主二进制 `generateAuthenticateSignature` / `VC setAuthenticateHandler` / `handleGenerateIdentity:` 走的是这个旧 API） | 同上 |
+| 3 | 假对象 `-isAuthenticated` / `-alias` / `-teamPlayerID` / `-gamePlayerID` / `-scopedPlayerID` / `-isUnderage` / `-multiplayerGamingRestricted` 等 | — | 固定返回已认证 + 固定 ID |
+| 4 | 假对象 `-setAuthenticateHandler:` | `0x1029353c4` / `0x1001acfc8` 调到这里 | 存 handler，主队列异步 `handler(nil, nil)` → 走 `handleAuthenticatePlayer:` 的成功分支 |
+| 5 | 假对象 `-fetchItemsForIdentityVerificationSignature:` | `0x1029354e4` / `0x1001ad2dc` 调到这里 | 回 `(publicKeyURL, 256B signature, 8B salt, now, nil)` |
+| 6 | `-[GAMECENTER_MANAGER doneGameCenterAuthentication:]` | `0x102935860` | 强制 `error = nil` 再调原实现；原实现 `cbz x2` 进成功分支：`localPlayer.isAuthenticated → alias → registerListener: → getUser:fromPlayer: → invokeEventCallback:@"GAMECENTER_LOGIN_..." withData:user` |
+| 7 | `-[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:]` | `0x1001ad40c` | 同上，强制 `error = nil` |
+| 8 | `-[VCONLINE_GAMECENTER_MANAGER verifyPlayer:publicKeyUrl:signature:salt:timestamp:]` | `0x1001ad0c8` | 直接 no-op；原实现 `dataWithContentsOfURL → SecCertificateCreateWithData → SecTrustEvaluate → SecKeyCopyPublicKey → CC_SHA256 → SecKeyRawVerify`，void 返回、结果丢弃 |
+| 9 | `+[DCAppAttestService isSupported]` | DeviceCheck | 固定 `YES` |
+| 10 | `-[DCAppAttestService generateKeyWithCompletionHandler:]` | DeviceCheck | 回固定 keyId + `nil` |
+| 11 | `-[DCAppAttestService attestKey:clientDataHash:completionHandler:]` | DeviceCheck | 回 1024B 假 attestation + `nil` |
+| 12 | `-[DCAppAttestService generateAssertion:clientDataHash:completionHandler:]` | DeviceCheck | 回 256B 假 assertion + `nil` |
+| 13 | `GKAchievement` / `GKScore` / `GKLeaderboard` 的 report / load | GameKit | 直接回成功 / 空数组，避免假身份下异步报错路径 |
+
+假对象兜底：`isKindOfClass:` 对 `GKLocalPlayer` 返回 `YES`；`valueForUndefinedKey:` 返回 `nil`；`methodSignatureForSelector:` / `forwardInvocation:` 对未知 selector 返回零值，不抛 `unrecognized selector`。
+
+---
+
+## 3. 构建
+
+> 本机（Windows）没有 Xcode / iOS SDK，二进制产物生成需在 macOS 上执行；下面两条路二选一。
+
+### 3.1 方式 A：Theos
+
+```bash
+cd NBAGC
+export THEOS=~/theos
+make clean && make
+make package          # 生成 packages/com.2ksports.nba2k27arcade.nbagc_*.deb
+```
+
+TrollStore / 越狱机安装 deb（`dpkg -i` 或 Filza 安装），tweak 通过 `NBAGC.plist` 自动注入 bundle `com.2ksports.nba2k27arcade`。
+
+### 3.2 方式 B：clang 直编 + IPA 注入（不依赖 Theos）
+
+```bash
+cd NBAGC
+chmod +x build_clang.sh inject_ipa.sh
+./build_clang.sh
+# 产出 out/NBAGC.dylib（arm64为主，arm64e失败自动跳过）
+
+./inject_ipa.sh /path/to/NBA2K27.ipa /path/to/NBA2K27_NBAGC.ipa
+```
+
+`inject_ipa.sh` 步骤：
+1. 解包 IPA，放 `Frameworks/NBAGC.dylib`
+2. `insert_dylib --strip-codesig --inplace @executable_path/Frameworks/NBAGC.dylib "NBA 2K27 Arcade Edition"`（无 `insert_dylib` 则 `optool install -c load -p ... -t ...`）
+3. `codesign -d --entitlements :-` 提取原 entitlement（含 `com.apple.developer.game-center`、`appattest-environment=production`、`application-identifier=6R98F8V5N5.com.2ksports.nba2k27arcade`）
+4. 重签 `Frameworks/*.dylib` 与 app 包
+5. zip 回 IPA
+
+安装：越狱机 / TrollStore（`ideviceinstaller -i NBA2K27_NBAGC.ipa` 或 Filza 点击安装）。
+原包已有 `Frameworks/NBA2K27.dylib`（UltimateFix）也伪造 `GKLocalPlayer`，两者同时存在不冲突（后安装的 hook 生效）；若要排除干扰可在重签前删掉它并去掉主二进制里对应 `LC_LOAD_DYLIB`。
+
+---
+
+## 4. 验证（控制台日志 / `idevicesyslog`）
+
+启动后应看到：
+
+```text
+[NBAGC] hooked +[GKLocalPlayer localPlayer]
+[NBAGC] hooked +[GKLocalPlayer local]
+[NBAGC] hooked -[GAMECENTER_MANAGER doneGameCenterAuthentication:]
+[NBAGC] hooked -[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:]
+[NBAGC] hooked -[VCONLINE_GAMECENTER_MANAGER verifyPlayer:publicKeyUrl:signature:salt:timestamp:]
+[NBAGC] hooked -[DCAppAttestService generateKeyWithCompletionHandler:]
+...
+[NBAGC] installed. bundle=com.2ksports.nba2k27arcade
+[NBAGC] fake setAuthenticateHandler -> handler(nil, nil) [authenticated=YES]
+[NBAGC] -[GAMECENTER_MANAGER doneGameCenterAuthentication:(null)] -> forced nil
+Player login success! ID: Player
+AUTHENTICATED
+[NBAGC] fake fetchItemsForIdentityVerificationSignature -> success (ts=...)
+[NBAGC] -[VCONLINE_GAMECENTER_MANAGER verifyPlayer:...] skipped ...
+```
+
+判定标准：
+- 不再出现 `GAMECENTER: Fetch authentication info failed` / `Game Center Unavaliable! Reason:`
+- 出现 `Player login success! ID:` 与 `AUTHENTICATED`
+- 出现 `GENERATE_SIGNATURE_SUCCESS`
+- 不再走 `GENERATE_SIGNATURE_FAIL`
+
+排查：
+- 找不到类 → 看 `NBAGC` 日志里 `not found on ...`，确认安装到了 `com.2ksports.nba2k27arcade` 而不是其他 App
+- 游戏崩在假对象上 → 看 `unrecognized selector` 栈，把该 selector 加进 `NBAGCFakeLocalPlayer` 显式实现
+- `insert_dylib` 后无法启动 → 确认主二进制 `cryptid=0`（不要再对它做 `cryptid` 处理），并用 `codesign -dv` 检查签名
+
+---
+
+## 4. 没有 Mac 怎么出成品 IPA（Windows 路线）
+
+`NBAGC.m` 必须用 iOS SDK（arm64-apple-ios17.0）编译，Windows 编不了 dylib；有两条路绕开"必须买 Mac"：
+
+### 4.1 路 A：GitHub Actions 云编译（推荐，本机零工具）
+
+1. GitHub 新建仓库（public），把整个 `NBAGC` 目录当仓库根推上去（`.github/workflows/build_nbagc.yml` 会被识别）。
+2. 把原 IPA 传到能直链下载的地方（GitHub Release 附件 / 网盘直链）。
+3. 仓库 → Actions → `build-nbagc` → Run workflow：
+   - `ipa_url` 留空：只出 `NBAGC.dylib`（artifact `NBAGC-dylib`）
+   - `ipa_url` 填直链：直接出成品 `NBA2K27_NBAGC.ipa`（artifact），下载即可安装
+4. 本机 Windows 只需要浏览器；不用装 Xcode / Theos / 任何工具。
+
+### 4.2 路 B：本地 Windows 注入（无需 Mac），dylib 从路 A 或 WSL 拿
+
+Windows 上注入和重打 IPA 纯 Python 就能做（已实测）：
+
+```powershell
+# 1) 拿 NBAGC.dylib：路 A 的 artifact，或 WSL+Theos 编出来，放到 NBAGC\out\NBAGC.dylib
+# 2) 注入 + 重打 IPA（输出未重签，供 TrollStore 直接装）
+python NBAGC\repack_no_mac.py "F:\ios.zip\ios\ios\NBA 2K27_ipa_contents" "E:\NBA2K27_NBAGC.ipa"
+# 也接受 .ipa 文件作为输入：python repack_no_mac.py input.ipa out.ipa
+```
+
+脚本做的事：复制 `Payload` 到临时目录（不动源目录）→ 放 `Frameworks/NBAGC.dylib` → `add_loadcmd.py` 给主二进制追加 `LC_LOAD_DYLIB @executable_path/Frameworks/NBAGC.dylib`（原 `ncmds 49 → 50`，只改 0x1578 起 72 字节零填充区）→ zip 成 IPA（约 1.6~1.7 GB）。
+
+不重签时的安装 / 签名：
+
+| 设备状态 | 怎么装 |
+|---|---|
+| TrollStore（ios 14.0–16.6.1 / 17.0 部分版本） | 直接点装，TrollStore 安装时自带伪签名处理 |
+| 越狱 + AppSync Unified | 直接 `Filza` 安装即可（AppSync 放行伪签） |
+| 未越狱、无 TrollStore | 用 Windows 版 **Sideloadly / AltStore** 以个人 Apple ID 重签安装；免费账号 7 天过期 |
+
+未越狱个人重签会丢掉 `com.apple.developer.game-center` / `appattest` entitlement，但 NBAGC 已经在客户端把 Game Center 判定全部短路，理论仍可用（未真机验证）。
+
+### 4.3 路 C：WSL2 + Theos 编 dylib（本机 Windows 完全离线）
+
+```bash
+# WSL2 Ubuntu
+sudo apt update && sudo apt install -y clang make git perl python3 zip unzip curl ldid
+git clone --recursive https://github.com/theos/theos.git ~/theos
+mkdir -p ~/theos/sdks && cd ~/theos/sdks
+# 从 https://github.com/theos/sdks/releases 下载 iPhoneOS17.x.sdk.tar.gz 后：
+tar xzf iPhoneOS17.x.sdk.tar.gz
+cd /mnt/e/workbuddycreat/2026-12-18-17-51-28/NBAGC
+THEOS=~/theos make            # 产出 .theos/obj/NBAGC.dylib（arm64）
+```
+
+（WSL 路线未在本机实测，按 Theos Linux 官方安装步骤执行；编出 dylib 后复制到 `NBAGC/out/NBAGC.dylib` 再走 4.2。）
+
+---
+
+## 5. 边界（照实说）
+
+- 本 dylib 处理的是**客户端**验证：`isAuthenticated`、身份五元组、本地 `SecTrust/SecKeyRawVerify` 验签、App Attest 本地调用、排行榜/成就上报回调。
+- 服务端（2K / Apple）若对身份签名做真实公钥验签，假签名过不了服务端；联机匹配、云端存档等依赖真实 Game Center 会话的功能不在本工具范围内。
+- Game Center 登录弹窗被短路，不会再弹系统登录界面。
+
+---
+
+## 6. 回滚
+
+- Theos：卸载 deb
+- IPA：用注入前的原始 IPA 重装
+- 所有操作只影响副本 IPA，原始 IPA 不动

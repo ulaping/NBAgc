@@ -1,0 +1,8 @@
+# build artifacts
+out/
+packages/
+*.dylib
+*.ipa
+*.deb
+.theos/
+.DS_Store
