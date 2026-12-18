@@ -29,6 +29,7 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import add_loadcmd  # noqa: E402
+import patch_static  # noqa: E402
 
 
 def find_app_and_exec(root):
@@ -122,6 +123,14 @@ def main():
     if rc != 0:
         print("[!] add_loadcmd failed")
         return 1
+
+    # v4：静态改写 ARCADEONLINE 6 个会话状态 getter（运行时不碰 __TEXT，避开 codesign Invalid Page）
+    if not args.no_static_patch:
+        print("[*] 静态补丁 6 个 ARCADEONLINE 会话状态 getter ...", flush=True)
+        rc2 = patch_static.apply(exe_path, show=True)
+        if rc2 != 0:
+            print("[!] patch_static failed")
+            return 1
 
     out_abs = os.path.abspath(args.output)
     os.makedirs(os.path.dirname(out_abs), exist_ok=True)

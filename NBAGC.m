@@ -24,11 +24,6 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
-#include <mach/mach.h>
-#include <mach-o/dyld.h>
-#include <libkern/OSCacheControl.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -318,23 +313,13 @@ static void nb_hook_loadScores(id self, SEL _cmd, void (^completion)(NSArray *, 
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil); });
 }
 
-#pragma mark - v3：强制 ARCADEONLINE 会话状态 + 网络追踪
+#pragma mark - v4：网络追踪（Documents/nbagc_trace.log）
 
-// 说明：
-//   1) 游戏进入主菜单前走 ARCADEONLINESERVICE_COMPONENT 的会话校验，服务器在 fake GC 身份下会回 403，
-//      脚本层据此弹“无法连接服务器”。下面直接把脚本层会查询的几个事件函数改成常量返回：
-//        IsSessionValid / HasVerifiedSession / IsAppAttestPassed / IsGameCenterAuthenticated /
-//        IsGameCenterAllowedAge -> true
-//        GetIsSessionDisabled -> false
-//   2) 同一条链路里还有 NSURLSession 请求，顺手把 URL/状态码写到 Documents/nbagc_trace.log，
-//      出问题可以直接从“文件”App 里取日志。
-
-static const uint64_t kNBAGCIsSessionValidVMA            = 0x10256E3B4ULL;
-static const uint64_t kNBAGCHasVerifiedSessionVMA        = 0x10256E7D4ULL;
-static const uint64_t kNBAGCIsAppAttestPassedVMA         = 0x10256E4BCULL;
-static const uint64_t kNBAGCIsGameCenterAuthenticatedVMA = 0x10256E16CULL;
-static const uint64_t kNBAGCIsGameCenterAllowedAgeVMA    = 0x10256E2ACULL;
-static const uint64_t kNBAGCGetIsSessionDisabledVMA      = 0x10256E8DCULL;
+// v3 曾在运行时改主二进制 __TEXT 代码页（vm_protect + memcpy），
+// iOS 27.2.1 的 codesign 页校验会立刻以 “CODESIGNING Invalid Page” SIGKILL。
+// v4 撤掉全部代码页补丁：ARCADEONLINE 的 6 个会话状态 getter 改为
+// repack_no_mac.py 在打包阶段调用 patch_static.py 静态改写 + 安装器重签。
+// 运行时不再碰任何 __TEXT 页，这里只保留 NSURLSession 请求日志。
 
 static char gNBAGCTracePath[1024];
 
@@ -368,50 +353,6 @@ static void NBAGCLog(NSString *fmt, ...) {
     }
     fprintf(fp, "%s %s\n", [[NSDate date] description].UTF8String, msg.UTF8String);
     fclose(fp);
-}
-
-static uintptr_t NBAGCMainSlide(void) {
-    static uintptr_t slide = 0;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
-        slide = (uintptr_t)hdr - (uintptr_t)0x100000000ULL;
-    });
-    return slide;
-}
-
-// 把函数开头两条指令换成 `mov w0, #imm; ret`（bool 返回）
-static void NBAGCPatchBoolRet(uint64_t vmaddr, BOOL retTrue, const char *name) {
-    uintptr_t addr = (uintptr_t)(vmaddr + NBAGCMainSlide());
-    long ps = sysconf(_SC_PAGESIZE);
-    if (ps <= 0) ps = 0x4000;
-    uintptr_t page = addr & ~((uintptr_t)ps - 1);
-    vm_size_t span = (vm_size_t)(addr - page) + 8;
-    span = (span + (vm_size_t)ps - 1) & ~((vm_size_t)ps - 1);
-
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, span, false,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        NBAGCLog(@"patch %s vm_protect failed kr=%d addr=%#lx", name, kr, (unsigned long)addr);
-        return;
-    }
-    uint32_t before = *(volatile uint32_t *)addr;
-    uint32_t insns[2] = { retTrue ? 0x52800020u : 0x52800000u, 0xD65F03C0u }; // mov w0,#1/0 ; ret
-    memcpy((void *)addr, insns, sizeof(insns));
-    __builtin___clear_cache((char *)addr, (char *)(addr + 8));
-    sys_icache_invalidate((void *)addr, 8);
-    vm_protect(mach_task_self(), (vm_address_t)page, span, false, VM_PROT_READ | VM_PROT_EXECUTE);
-    NBAGCLog(@"patched %-34s @ %#lx  %#x -> mov w0,#%d; ret", name, (unsigned long)addr, before, retTrue ? 1 : 0);
-}
-
-static void NBAGCForceArcadeOnlineSession(void) {
-    NBAGCLog(@"slide=%#lx base=%p", (unsigned long)NBAGCMainSlide(), _dyld_get_image_header(0));
-    NBAGCPatchBoolRet(kNBAGCIsSessionValidVMA,            YES, "IsSessionValidWithId");
-    NBAGCPatchBoolRet(kNBAGCHasVerifiedSessionVMA,        YES, "HasVerifiedSessionWithId");
-    NBAGCPatchBoolRet(kNBAGCIsAppAttestPassedVMA,         YES, "IsAppAttestPassedWithId");
-    NBAGCPatchBoolRet(kNBAGCIsGameCenterAuthenticatedVMA, YES, "IsGameCenterAuthenticatedWithId");
-    NBAGCPatchBoolRet(kNBAGCIsGameCenterAllowedAgeVMA,    YES, "IsGameCenterAllowedAgeWithId");
-    NBAGCPatchBoolRet(kNBAGCGetIsSessionDisabledVMA,      NO,  "GetIsSessionDisabledWithId");
 }
 
 #pragma mark NSURLSession 追踪
