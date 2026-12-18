@@ -40,6 +40,9 @@ TARGETS = [
     ("IsGameCenterAuthenticatedWithId", 0x10256E16C, 1),
     ("IsGameCenterAllowedAgeWithId",    0x10256E2AC, 1),
     ("GetIsSessionDisabledWithId",      0x10256E8DC, 0),
+    # v5: GAMECENTERUTILITY_COMPONENT 事件 getter（__DATA_CONST 事件表 @0xbc523f0 / 0xbc52480）
+    ("GAMECENTERUTILITY_IsAuthenticatedWithId",      0x102582ED4, 1),
+    ("GAMECENTERUTILITY_IsPlayerPhotoDisabledWithId", 0x102583604, 1),
 ]
 
 

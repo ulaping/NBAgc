@@ -30,6 +30,8 @@
 
 static const char *kNBAGCTag = "[NBAGC]";
 
+static void NBAGCLog(NSString *fmt, ...);
+
 static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     Class c = objc_getClass(name);
     if (c) return c;
@@ -106,12 +108,12 @@ static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     if (!handler) return;
     // 防止游戏在回调里再次 set 导致无限重入
     if (self.handlerCallCount > 32) {
-        NSLog(@"%s fake setAuthenticateHandler: reentry cap hit, skip", kNBAGCTag);
+        NBAGCLog(@"%s fake setAuthenticateHandler: reentry cap hit, skip", kNBAGCTag);
         return;
     }
     self.handlerCallCount += 1;
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSLog(@"%s fake setAuthenticateHandler -> handler(nil, nil) [authenticated=YES]", kNBAGCTag);
+        NBAGCLog(@"%s fake setAuthenticateHandler -> handler(nil, nil) [authenticated=YES]", kNBAGCTag);
         handler(nil, nil);
     });
 }
@@ -130,7 +132,7 @@ static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     NSData *salt = [NSMutableData dataWithLength:8];
     uint64_t timestamp = (uint64_t)[[NSDate date] timeIntervalSince1970];
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSLog(@"%s fake fetchItemsForIdentityVerificationSignature -> success (ts=%llu)",
+        NBAGCLog(@"%s fake fetchItemsForIdentityVerificationSignature -> success (ts=%llu)",
               kNBAGCTag, (unsigned long long)timestamp);
         completion(url, signature, salt, timestamp, nil);
     });
@@ -204,7 +206,7 @@ static GKLocalPlayer *nb_hook_local(id self, SEL _cmd) {
 
 // -[GAMECENTER_MANAGER doneGameCenterAuthentication:] —— 无论 error 是什么，一律按 nil 走成功分支
 static void nb_hook_gcDoneAuth(id self, SEL _cmd, id error) {
-    NSLog(@"%s -[GAMECENTER_MANAGER doneGameCenterAuthentication:%@] -> forced nil", kNBAGCTag, error);
+    NBAGCLog(@"%s -[GAMECENTER_MANAGER doneGameCenterAuthentication:%@] -> forced nil", kNBAGCTag, error);
     if (gOrig_gcDoneAuth) {
         ((void (*)(id, SEL, id))gOrig_gcDoneAuth)(self, _cmd, nil);
     }
@@ -212,7 +214,7 @@ static void nb_hook_gcDoneAuth(id self, SEL _cmd, id error) {
 
 // -[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:] —— 同上
 static void nb_hook_vcDoneAuth(id self, SEL _cmd, id error) {
-    NSLog(@"%s -[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:%@] -> forced nil", kNBAGCTag, error);
+    NBAGCLog(@"%s -[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:%@] -> forced nil", kNBAGCTag, error);
     if (gOrig_vcDoneAuth) {
         ((void (*)(id, SEL, id))gOrig_vcDoneAuth)(self, _cmd, nil);
     }
@@ -222,7 +224,7 @@ static void nb_hook_vcDoneAuth(id self, SEL _cmd, id error) {
 // 原实现：dataWithContentsOfURL(publicKeyUrl) -> SecTrust -> SecKeyRawVerify，void 返回，结果丢弃。
 // 直接 no-op，省掉证书下载和验签。
 static void nb_hook_vcVerifyPlayer(id self, SEL _cmd, id player, id publicKeyUrl, id signature, id salt, uint64_t timestamp) {
-    NSLog(@"%s -[VCONLINE_GAMECENTER_MANAGER verifyPlayer:...] skipped (player=%@ url=%@ saltLen=%lu sigLen=%lu ts=%llu)",
+    NBAGCLog(@"%s -[VCONLINE_GAMECENTER_MANAGER verifyPlayer:...] skipped (player=%@ url=%@ saltLen=%lu sigLen=%lu ts=%llu)",
           kNBAGCTag, player, publicKeyUrl,
           (unsigned long)[(NSData *)salt length],
           (unsigned long)[(NSData *)signature length],
@@ -242,7 +244,7 @@ static NSData *NBAGCFakeBlob(NSUInteger length) {
 }
 
 static void nb_hook_dc_generateKey(id self, SEL _cmd, void (^completion)(NSString *, NSError *)) {
-    NSLog(@"%s -[DCAppAttestService generateKeyWithCompletionHandler:] -> fake keyId", kNBAGCTag);
+    NBAGCLog(@"%s -[DCAppAttestService generateKeyWithCompletionHandler:] -> fake keyId", kNBAGCTag);
     if (!completion) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         completion(kNBAGCFakeKeyID, nil);
@@ -250,7 +252,7 @@ static void nb_hook_dc_generateKey(id self, SEL _cmd, void (^completion)(NSStrin
 }
 
 static void nb_hook_dc_attestKey(id self, SEL _cmd, id keyId, id clientDataHash, void (^completion)(NSData *, NSError *)) {
-    NSLog(@"%s -[DCAppAttestService attestKey:%@ clientDataHash:(%lu) completionHandler:] -> fake attestation",
+    NBAGCLog(@"%s -[DCAppAttestService attestKey:%@ clientDataHash:(%lu) completionHandler:] -> fake attestation",
           kNBAGCTag, keyId, (unsigned long)[(NSData *)clientDataHash length]);
     if (!completion) return;
     NSData *attestation = NBAGCFakeBlob(1024);
@@ -260,7 +262,7 @@ static void nb_hook_dc_attestKey(id self, SEL _cmd, id keyId, id clientDataHash,
 }
 
 static void nb_hook_dc_generateAssertion(id self, SEL _cmd, id keyId, id clientDataHash, void (^completion)(NSData *, NSError *)) {
-    NSLog(@"%s -[DCAppAttestService generateAssertion:%@ clientDataHash:(%lu) completionHandler:] -> fake assertion",
+    NBAGCLog(@"%s -[DCAppAttestService generateAssertion:%@ clientDataHash:(%lu) completionHandler:] -> fake assertion",
           kNBAGCTag, keyId, (unsigned long)[(NSData *)clientDataHash length]);
     if (!completion) return;
     NSData *assertion = NBAGCFakeBlob(256);
@@ -270,47 +272,110 @@ static void nb_hook_dc_generateAssertion(id self, SEL _cmd, id keyId, id clientD
 }
 
 static BOOL nb_hook_dc_isSupported(id self, SEL _cmd) {
-    NSLog(@"%s +[DCAppAttestService isSupported] -> YES", kNBAGCTag);
+    NBAGCLog(@"%s +[DCAppAttestService isSupported] -> YES", kNBAGCTag);
     return YES;
 }
 
 #pragma mark - 排行榜 / 成就上报短路
 
 static void nb_hook_reportAchievement(id self, SEL _cmd, void (^completion)(NSError *)) {
-    NSLog(@"%s -[GKAchievement reportAchievementWithCompletionHandler:] -> fake success", kNBAGCTag);
+    NBAGCLog(@"%s -[GKAchievement reportAchievementWithCompletionHandler:] -> fake success", kNBAGCTag);
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
 }
 
 static void nb_hook_reportAchievements(id self, SEL _cmd, id achievements, void (^completion)(NSError *)) {
-    NSLog(@"%s +[GKAchievement reportAchievements:withCompletionHandler:] -> fake success (%lu)",
+    NBAGCLog(@"%s +[GKAchievement reportAchievements:withCompletionHandler:] -> fake success (%lu)",
           kNBAGCTag, (unsigned long)[(NSArray *)achievements count]);
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
 }
 
 static void nb_hook_loadAchievements(id self, SEL _cmd, void (^completion)(NSArray *, NSError *)) {
-    NSLog(@"%s +[GKAchievement loadAchievementsWithCompletionHandler:] -> fake empty", kNBAGCTag);
+    NBAGCLog(@"%s +[GKAchievement loadAchievementsWithCompletionHandler:] -> fake empty", kNBAGCTag);
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil); });
 }
 
 static void nb_hook_reportScore(id self, SEL _cmd, void (^completion)(NSError *)) {
-    NSLog(@"%s -[GKScore reportScoreWithCompletionHandler:] -> fake success", kNBAGCTag);
+    NBAGCLog(@"%s -[GKScore reportScoreWithCompletionHandler:] -> fake success", kNBAGCTag);
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
 }
 
 static void nb_hook_reportScores(id self, SEL _cmd, id scores, void (^completion)(NSError *)) {
-    NSLog(@"%s +[GKScore reportScores:withCompletionHandler:] -> fake success (%lu)",
+    NBAGCLog(@"%s +[GKScore reportScores:withCompletionHandler:] -> fake success (%lu)",
           kNBAGCTag, (unsigned long)[(NSArray *)scores count]);
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
 }
 
 static void nb_hook_loadLeaderboards(id self, SEL _cmd, void (^completion)(NSArray *, NSError *)) {
-    NSLog(@"%s +[GKLeaderboard loadLeaderboardsWithCompletionHandler:] -> fake empty", kNBAGCTag);
+    NBAGCLog(@"%s +[GKLeaderboard loadLeaderboardsWithCompletionHandler:] -> fake empty", kNBAGCTag);
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil); });
 }
 
 static void nb_hook_loadScores(id self, SEL _cmd, void (^completion)(NSArray *, NSError *)) {
-    NSLog(@"%s -[GKLeaderboard loadScoresWithCompletionHandler:] -> fake empty", kNBAGCTag);
+    NBAGCLog(@"%s -[GKLeaderboard loadScoresWithCompletionHandler:] -> fake empty", kNBAGCTag);
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil); });
+}
+
+#pragma mark - v5：额外 GameKit 入口调用追踪（只记录，不改行为）
+
+static void NBAGCSwizzleClassMethod(Class cls, const char *name, IMP newImp, IMP *outOld);
+static void NBAGCSwizzleInstanceMethod(Class cls, const char *name, IMP newImp, IMP *outOld);
+
+static IMP gOrig_mm_shared;
+static IMP gOrig_mm_find;
+static IMP gOrig_mm_findHosted;
+static IMP gOrig_mmvc_initReq;
+static IMP gOrig_gcvc_lb;
+static IMP gOrig_gkplayer_photo;
+
+static id nb_trace_mm_shared(id self, SEL _cmd) {
+    NBAGCLog(@"gktrace +[GKMatchmaker sharedMatchmaker]");
+    return gOrig_mm_shared ? ((id (*)(id, SEL))gOrig_mm_shared)(self, _cmd) : nil;
+}
+
+static void nb_trace_mm_find(id self, SEL _cmd, id req, id completion) {
+    NBAGCLog(@"gktrace -[GKMatchmaker findMatchForRequest:withCompletionHandler:] req=%@", req);
+    if (gOrig_mm_find) ((void (*)(id, SEL, id, id))gOrig_mm_find)(self, _cmd, req, completion);
+}
+
+static void nb_trace_mm_findHosted(id self, SEL _cmd, id req, id completion) {
+    NBAGCLog(@"gktrace -[GKMatchmaker findPlayersForHostedRequest:withCompletionHandler:] req=%@", req);
+    if (gOrig_mm_findHosted) ((void (*)(id, SEL, id, id))gOrig_mm_findHosted)(self, _cmd, req, completion);
+}
+
+static id nb_trace_mmvc_initReq(id self, SEL _cmd, id req) {
+    NBAGCLog(@"gktrace -[GKMatchmakerViewController initWithMatchRequest:] req=%@", req);
+    return gOrig_mmvc_initReq ? ((id (*)(id, SEL, id))gOrig_mmvc_initReq)(self, _cmd, req) : nil;
+}
+
+static id nb_trace_gcvc_lb(id self, SEL _cmd, id lb, long scope, long tscope) {
+    NBAGCLog(@"gktrace -[GKGameCenterViewController initWithLeaderboard:playerScope:timeScope:] lb=%@ scope=%ld tscope=%ld", lb, scope, tscope);
+    return gOrig_gcvc_lb ? ((id (*)(id, SEL, id, long, long))gOrig_gcvc_lb)(self, _cmd, lb, scope, tscope) : nil;
+}
+
+static void nb_trace_gkplayer_photo(id self, SEL _cmd, long size, id completion) {
+    NBAGCLog(@"gktrace -[GKPlayer loadPhotoForSize:withCompletionHandler:] size=%ld player=%@", size, self);
+    if (gOrig_gkplayer_photo) ((void (*)(id, SEL, long, id))gOrig_gkplayer_photo)(self, _cmd, size, completion);
+}
+
+static void NBAGCTraceExtraGameKit(void) {
+    Class mm = objc_getClass("GKMatchmaker");
+    if (mm) {
+        NBAGCSwizzleClassMethod(mm, "sharedMatchmaker", (IMP)nb_trace_mm_shared, &gOrig_mm_shared);
+        NBAGCSwizzleInstanceMethod(mm, "findMatchForRequest:withCompletionHandler:", (IMP)nb_trace_mm_find, &gOrig_mm_find);
+        NBAGCSwizzleInstanceMethod(mm, "findPlayersForHostedRequest:withCompletionHandler:", (IMP)nb_trace_mm_findHosted, &gOrig_mm_findHosted);
+    }
+    Class mmvc = objc_getClass("GKMatchmakerViewController");
+    if (mmvc) {
+        NBAGCSwizzleInstanceMethod(mmvc, "initWithMatchRequest:", (IMP)nb_trace_mmvc_initReq, &gOrig_mmvc_initReq);
+    }
+    Class gcvc = objc_getClass("GKGameCenterViewController");
+    if (gcvc) {
+        NBAGCSwizzleInstanceMethod(gcvc, "initWithLeaderboard:playerScope:timeScope:", (IMP)nb_trace_gcvc_lb, &gOrig_gcvc_lb);
+    }
+    Class gkp = objc_getClass("GKPlayer");
+    if (gkp) {
+        NBAGCSwizzleInstanceMethod(gkp, "loadPhotoForSize:withCompletionHandler:", (IMP)nb_trace_gkplayer_photo, &gOrig_gkplayer_photo);
+    }
 }
 
 #pragma mark - v4：网络追踪（Documents/nbagc_trace.log）
@@ -373,9 +438,9 @@ static void NBAGCLog(NSString *fmt, ...) {
         Method m2 = class_getInstanceMethod(c, mine);
         if (m1 && m2) {
             method_exchangeImplementations(m1, m2);
-            NSLog(@"%s NSURLSession dataTaskWithRequest:completionHandler: swizzled", kNBAGCTag);
+            NBAGCLog(@"%s NSURLSession dataTaskWithRequest:completionHandler: swizzled", kNBAGCTag);
         } else {
-            NSLog(@"%s NSURLSession swizzle skipped (m1=%p m2=%p)", kNBAGCTag, m1, m2);
+            NBAGCLog(@"%s NSURLSession swizzle skipped (m1=%p m2=%p)", kNBAGCTag, m1, m2);
         }
     });
 }
@@ -412,34 +477,34 @@ static void NBAGCLog(NSString *fmt, ...) {
 
 static void NBAGCSwizzleClassMethod(Class cls, const char *name, IMP newImp, IMP *outOld) {
     if (!cls) {
-        NSLog(@"%s class nil for +%s", kNBAGCTag, name);
+        NBAGCLog(@"%s class nil for +%s", kNBAGCTag, name);
         return;
     }
     SEL sel = sel_registerName(name);
     Method m = class_getClassMethod(cls, sel);
     if (!m) {
-        NSLog(@"%s class method %s not found on %s", kNBAGCTag, name, class_getName(cls));
+        NBAGCLog(@"%s class method %s not found on %s", kNBAGCTag, name, class_getName(cls));
         return;
     }
     IMP old = method_setImplementation(m, newImp);
     if (outOld) *outOld = old;
-    NSLog(@"%s hooked +[%s %s]", kNBAGCTag, class_getName(cls), name);
+    NBAGCLog(@"%s hooked +[%s %s]", kNBAGCTag, class_getName(cls), name);
 }
 
 static void NBAGCSwizzleInstanceMethod(Class cls, const char *name, IMP newImp, IMP *outOld) {
     if (!cls) {
-        NSLog(@"%s class nil for -%s", kNBAGCTag, name);
+        NBAGCLog(@"%s class nil for -%s", kNBAGCTag, name);
         return;
     }
     SEL sel = sel_registerName(name);
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
-        NSLog(@"%s instance method %s not found on %s", kNBAGCTag, name, class_getName(cls));
+        NBAGCLog(@"%s instance method %s not found on %s", kNBAGCTag, name, class_getName(cls));
         return;
     }
     IMP old = method_setImplementation(m, newImp);
     if (outOld) *outOld = old;
-    NSLog(@"%s hooked -[%s %s]", kNBAGCTag, class_getName(cls), name);
+    NBAGCLog(@"%s hooked -[%s %s]", kNBAGCTag, class_getName(cls), name);
 }
 
 static void NBAGCInstall(void) {
@@ -451,7 +516,7 @@ static void NBAGCInstall(void) {
             NBAGCSwizzleClassMethod(gkLocal, "localPlayer", (IMP)nb_hook_localPlayer, (IMP *)&gOrig_localPlayer);
             NBAGCSwizzleClassMethod(gkLocal, "local", (IMP)nb_hook_local, (IMP *)&gOrig_local);
         } else {
-            NSLog(@"%s GKLocalPlayer not found (GameKit not loaded?)", kNBAGCTag);
+            NBAGCLog(@"%s GKLocalPlayer not found (GameKit not loaded?)", kNBAGCTag);
         }
 
         // 主二进制内的两个 Game Center 管理类
@@ -471,7 +536,7 @@ static void NBAGCInstall(void) {
             NBAGCSwizzleInstanceMethod(dc, "attestKey:clientDataHash:completionHandler:", (IMP)nb_hook_dc_attestKey, NULL);
             NBAGCSwizzleInstanceMethod(dc, "generateAssertion:clientDataHash:completionHandler:", (IMP)nb_hook_dc_generateAssertion, NULL);
         } else {
-            NSLog(@"%s DCAppAttestService not found", kNBAGCTag);
+            NBAGCLog(@"%s DCAppAttestService not found", kNBAGCTag);
         }
 
         // GKAchievement
@@ -490,7 +555,9 @@ static void NBAGCInstall(void) {
         NBAGCSwizzleInstanceMethod(lb, "loadScoresWithCompletionHandler:", (IMP)nb_hook_loadScores, NULL);
         NBAGCSwizzleClassMethod(lb, "loadLeaderboardsWithCompletionHandler:", (IMP)nb_hook_loadLeaderboards, NULL);
 
-        NBAGCLog(@"installed. bundle=%@ (v4: no runtime __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCTraceExtraGameKit();
+
+        NBAGCLog(@"installed. bundle=%@ (v5: trace hooks, no runtime __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
