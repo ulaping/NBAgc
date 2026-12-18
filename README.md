@@ -121,11 +121,13 @@ AUTHENTICATED
 ### 4.1 路 A：GitHub Actions 云编译（推荐，本机零工具）
 
 1. GitHub 新建仓库（public），把整个 `NBAGC` 目录当仓库根推上去（`.github/workflows/build_nbagc.yml` 会被识别）。
-2. 把原 IPA 传到能直链下载的地方（GitHub Release 附件 / 网盘直链）。
-3. 仓库 → Actions → `build-nbagc` → Run workflow：
-   - `ipa_url` 留空：只出 `NBAGC.dylib`（artifact `NBAGC-dylib`）
-   - `ipa_url` 填直链：直接出成品 `NBA2K27_NBAGC.ipa`（artifact），下载即可安装
-4. 本机 Windows 只需要浏览器；不用装 Xcode / Theos / 任何工具。
+2. push 到 `main` 自动触发，或仓库 → Actions → `build-nbagc` → Run workflow。
+3. 流程（`ubuntu-24.04` runner，避免 macOS runner 的分钟数/账单问题）：
+   - `apt install clang lld`
+   - `git clone --filter=blob:none --sparse https://github.com/theos/sdks.git` 只取 `iPhoneOS16.5.sdk`
+   - `clang -target arm64-apple-ios15.0 -isysroot <SDK> -fobjc-arc -dynamiclib -fuse-ld=lld -Wl,-undefined,dynamic_lookup -Wl,-adhoc_codesign -framework Foundation -framework UIKit -framework GameKit -o out/NBAGC.dylib NBAGC.m`
+   - 上传 artifact `NBAGC-dylib`（内含 `NBAGC.dylib`，arm64，ad-hoc 签名）
+4. 下载 artifact → 解压出 `NBAGC.dylib` 放到 `NBAGC\out\NBAGC.dylib` → 走 4.2 本地注入打包。
 
 ### 4.2 路 B：本地 Windows 注入（无需 Mac），dylib 从路 A 或 WSL 拿
 
