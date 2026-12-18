@@ -609,44 +609,40 @@ static int NBAGCUnwindFP(uintptr_t pc, uintptr_t fp, uintptr_t lr,
     return n;
 }
 
-// v10d：剥离 PAC 签名后判断地址是否落在主二进制 __TEXT。
-// iOS arm64e 的栈上返回地址带 PAC（高位签名），直接比较范围会被过滤掉；
-// 低 36/40/48 位包含真实 VA，逐级掩码尝试即可还原。
-static uintptr_t NBAGCPACStrip(uintptr_t v, uintptr_t textLo, uintptr_t textHi,
+// v10d：剥离 PAC 签名后判断地址是否落在主二进制 __text。
+// v11：范围收紧到 __text 节区间（[0x100004a20, 0x103f9ad1c)，排除 header/stub/
+// 方法列表等数据噪音），并要求 4 字节对齐（AArch64 指令必对齐）。
+static const uintptr_t kNBAGCCodeLoOff = 0x4a20;      // __TEXT.__text 起始偏移
+static const uintptr_t kNBAGCCodeSize  = 0x3f962fc;   // __text 大小
+
+static uintptr_t NBAGCPACStrip(uintptr_t v, uintptr_t codeLo, uintptr_t codeHi,
                                uintptr_t slide, int *hit) {
     static const uint64_t masks[] = {
         0x0000000FFFFFFFFFULL,  // 36-bit iOS user VA
         0x000000FFFFFFFFFFULL,  // 40-bit
         0x0000FFFFFFFFFFFFULL,  // 48-bit
     };
-    if (v >= textLo && v < textHi) { *hit = 1; return v - slide; }
+    if (v >= codeLo && v < codeHi && (v & 3) == 0) { *hit = 1; return v - slide; }
     for (int i = 0; i < 3; i++) {
         uintptr_t c = v & (uintptr_t)masks[i];
-        if (c >= textLo && c < textHi) { *hit = 1; return c - slide; }
+        if (c >= codeLo && c < codeHi && (c & 3) == 0) { *hit = 1; return c - slide; }
     }
     *hit = 0;
     return 0;
 }
 
-// v10c/v10d：不依赖 FP 链，直接扫描主线程栈内存。
-// 即使业务函数编译时用了 -fomit-frame-pointer，返回地址仍然保存在栈上；
-// v10d 增加 PAC 剥离，避免带签名的返回地址被范围过滤掉。
-static int NBAGCScanStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
-                          uintptr_t *out, int maxDepth) {
+// v11：扫描单个线程。pc/lr + SP 起 32KB 栈内存，收集落在 __text 的去重静态 VA。
+static int NBAGCScanThreadStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
+                                uintptr_t codeLo, uintptr_t codeHi,
+                                uintptr_t *out, int maxDepth) {
     int n = 0;
-    if (gNBAGCImageBase == 0) return 0;
-    uintptr_t textLo = 0x100000000 + gNBAGCImageBase;
-    uintptr_t textHi = textLo + gNBAGCTextSize;
-
     int hit = 0;
-    uintptr_t va = NBAGCPACStrip(pc, textLo, textHi, gNBAGCImageBase, &hit);
-    if (hit) { out[n++] = va; if (n >= maxDepth) return n; }
+    uintptr_t va = NBAGCPACStrip(pc, codeLo, codeHi, gNBAGCImageBase, &hit);
+    if (hit) out[n++] = va;
     hit = 0;
-    va = NBAGCPACStrip(lr, textLo, textHi, gNBAGCImageBase, &hit);
-    if (hit) { out[n++] = va; if (n >= maxDepth) return n; }
+    va = NBAGCPACStrip(lr, codeLo, codeHi, gNBAGCImageBase, &hit);
+    if (hit && n < maxDepth) out[n++] = va;
 
-    // 从 SP 开始扫 32KB 栈内存。栈上保存所有调用者的返回地址，
-    // 即使没有 FP 链也能找到真实业务函数。
     enum { STACK_SCAN_BYTES = 32768 };
     uint8_t buf[STACK_SCAN_BYTES];
     vm_size_t outSz = 0;
@@ -658,7 +654,7 @@ static int NBAGCScanStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
         uintptr_t v = 0;
         memcpy(&v, buf + i * 8, 8);
         hit = 0;
-        va = NBAGCPACStrip(v, textLo, textHi, gNBAGCImageBase, &hit);
+        va = NBAGCPACStrip(v, codeLo, codeHi, gNBAGCImageBase, &hit);
         if (!hit) continue;
         int dup = 0;
         for (int j = 0; j < n; j++) {
@@ -669,48 +665,97 @@ static int NBAGCScanStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
     return n;
 }
 
+// v11：全线程采样。
+// v10d 实测：用户点击期间主线程栈上没有任何业务地址（主线程在 runloop 休眠，
+// UI/逻辑都在引擎自己的线程上）。所以改为枚举任务内所有线程逐个扫：
+//   task_threads → 每个非自身线程线程 suspend → 读 pc/sp/lr + 扫栈 → resume。
+// 每个线程按 VA 集合哈希去重，只有栈内容变化才写一行：`<秒> t<port> <va>...`。
+// 日志上限 24MB，防止打爆存储。
 static void *NBAGCSampleThread(void *arg) {
     (void)arg;
-    uintptr_t frames[48];
-    // v10c：栈扫描不依赖 FP 链；20ms 一次，控制日志量
-    while (gNBAGCSampling) {
-        usleep(20000);  // 20ms 一次
-        if (gNBAGCMainThread == MACH_PORT_NULL) break;
-        if (thread_suspend(gNBAGCMainThread) != KERN_SUCCESS) continue;
+    mach_port_t selfPort = mach_thread_self();
+    uintptr_t frames[32];
+    uintptr_t codeLo = 0x100000000 + gNBAGCImageBase + kNBAGCCodeLoOff;
+    uintptr_t codeHi = codeLo + kNBAGCCodeSize;
 
-        uintptr_t pc = 0, sp = 0, lr = 0;
-        nb_arm_thread_state64_t state;
-        mach_msg_type_number_t count = NB_ARM_THREAD_STATE64_COUNT;
-        kern_return_t kr = thread_get_state(gNBAGCMainThread, NB_ARM_THREAD_STATE64,
-                                            (thread_state_t)&state, &count);
-        if (kr == KERN_SUCCESS) {
-            pc = (uintptr_t)state.__pc;
-            sp = (uintptr_t)state.__sp;
-            lr = (uintptr_t)state.__lr;   // x30
-        }
-        int n = 0;
-        if (kr == KERN_SUCCESS) n = NBAGCScanStack(pc, sp, lr, frames, 48);
-        thread_resume(gNBAGCMainThread);
+    enum { MAX_TRACK = 96 };
+    mach_port_t seenPort[MAX_TRACK];
+    uint64_t seenHash[MAX_TRACK];
+    int seenCount = 0;
 
-        // v10c：栈扫描不依赖 FP 链，至少 1 个主二进制地址就记录。
-        // 每样本最多 48 个去重 VA，20ms 一次，1 分钟约 2-3MB。
-        if (n >= 1 && gNBAGCStackPath[0]) {
+    long logBytes = 0;
+    {
+        FILE *pf = fopen(gNBAGCStackPath, "a");
+        if (pf) { fseek(pf, 0, SEEK_END); logBytes = ftell(pf); fclose(pf); }
+    }
+    int stopped = 0;
+
+    while (gNBAGCSampling && !stopped) {
+        usleep(10000);  // 10ms 一轮
+        if (!gNBAGCStackPath[0]) break;
+
+        thread_act_array_t threads = NULL;
+        mach_msg_type_number_t nth = 0;
+        if (task_threads(mach_task_self(), &threads, &nth) != KERN_SUCCESS) continue;
+
+        for (mach_msg_type_number_t ti = 0; ti < nth && !stopped; ti++) {
+            mach_port_t th = threads[ti];
+            if (th == selfPort) continue;
+            if (thread_suspend(th) != KERN_SUCCESS) continue;
+
+            int n = 0;
+            nb_arm_thread_state64_t state;
+            mach_msg_type_number_t count = NB_ARM_THREAD_STATE64_COUNT;
+            if (thread_get_state(th, NB_ARM_THREAD_STATE64,
+                                 (thread_state_t)&state, &count) == KERN_SUCCESS) {
+                n = NBAGCScanThreadStack((uintptr_t)state.__pc, (uintptr_t)state.__sp,
+                                         (uintptr_t)state.__lr, codeLo, codeHi,
+                                         frames, 32);
+            }
+            thread_resume(th);
+            if (n <= 0) continue;
+
+            uint64_t h = 1469598103934665603ULL;
+            for (int i = 0; i < n; i++) { h ^= frames[i]; h *= 1099511628211ULL; }
+            int idx = -1;
+            for (int s = 0; s < seenCount; s++) {
+                if (seenPort[s] == th) { idx = s; break; }
+            }
+            if (idx < 0) {
+                if (seenCount >= MAX_TRACK) continue;
+                idx = seenCount++;
+                seenPort[idx] = th;
+            }
+            if (seenHash[idx] == h) continue;   // 栈没变，不重复记
+            seenHash[idx] = h;
+
             FILE *sf = fopen(gNBAGCStackPath, "a");
             if (sf) {
-                fprintf(sf, "%ld", (long)time(NULL));
+                fprintf(sf, "%ld t%x", (long)time(NULL), (unsigned)th);
                 for (int i = 0; i < n; i++) fprintf(sf, " %016lx", (unsigned long)frames[i]);
                 fputc('\n', sf);
                 fclose(sf);
+                logBytes += 40 + n * 17;
+                if (logBytes > 24 * 1024 * 1024) stopped = 1;
             }
         }
+        // 释放 task_threads 返回的端口权限与数组（否则端口表会泄爆）
+        for (mach_msg_type_number_t ti = 0; ti < nth; ti++) {
+            mach_port_deallocate(mach_task_self(), threads[ti]);
+        }
+        if (threads && nth) {
+            vm_deallocate(mach_task_self(), (vm_address_t)threads,
+                          nth * sizeof(thread_act_t));
+        }
     }
+    if (stopped) NBAGCLog(@"%s v11 sampler: stack log hit 24MB cap, stopped", kNBAGCTag);
     return NULL;
 }
 
 static void NBAGCInstallV10Sampler(void) {
     NBAGCStackInit();
     if (!gNBAGCStackPath[0]) {
-        NBAGCLog(@"%s v10 sampler: no Documents path, skip", kNBAGCTag);
+        NBAGCLog(@"%s v11 sampler: no Documents path, skip", kNBAGCTag);
         return;
     }
     gNBAGCSampling = 1;
@@ -720,7 +765,7 @@ static void NBAGCInstallV10Sampler(void) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     int rc = pthread_create(&th, &attr, NBAGCSampleThread, NULL);
     pthread_attr_destroy(&attr);
-    NBAGCLog(@"%s v10 stack sampler STARTED rc=%d base=%#lx path=%s",
+    NBAGCLog(@"%s v11 all-thread sampler STARTED rc=%d base=%#lx path=%s",
              kNBAGCTag, rc, (unsigned long)gNBAGCImageBase, gNBAGCStackPath);
 }
 
@@ -1131,7 +1176,7 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v10d: stack scanner + PAC strip -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v11: all-thread stack scanner -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
