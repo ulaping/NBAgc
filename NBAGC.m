@@ -27,10 +27,19 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include <mach/mach.h>
+#include <mach/thread_act.h>
+#include <mach/vm_map.h>
+#include <mach-o/dyld.h>
+#include <arm/thread_status.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <time.h>
 
 static const char *kNBAGCTag = "[NBAGC]";
 
 static void NBAGCLog(NSString *fmt, ...);
+static void NBAGCInstallV10Sampler(void);
 
 static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     Class c = objc_getClass(name);
@@ -530,6 +539,118 @@ static void NBAGCLog(NSString *fmt, ...) {
     fclose(fp);
 }
 
+#pragma mark - v10：主线程调用栈采样（动态定位弹窗真实函数，不改 __TEXT）
+
+// 设计：后台线程周期性 suspend 主线程，读 ARM64 寄存器（pc/x29(fp)/x30(lr)），
+// 沿 frame pointer 链 unwind，只记录落在主二进制 __TEXT 的返回地址，转成静态 VA。
+// 完全不写内存、不 hook 业务、不 objc_retain 任何裸指针 —— 规避 v3(代码页)/v7(retain) 闪退。
+// 触发窗口：用户在主菜单点「辉煌生涯」等入口弹窗的那一刻，采样线程会抓到
+// VCUSERS::ShowSignInDialog 及其上游调用者的栈帧。
+
+static mach_port_t gNBAGCMainThread = MACH_PORT_NULL;
+static uintptr_t gNBAGCImageBase = 0;      // 主二进制运行时 slide（__TEXT vmaddr 0x100000000 对应）
+static uintptr_t gNBAGCTextSize = 0xb924000;
+static char gNBAGCStackPath[1024];
+static volatile int gNBAGCSampling = 0;
+
+static void NBAGCStackInit(void) {
+    gNBAGCMainThread = mach_thread_self();  // constructor 在主线程执行 → 拿到主线程 port
+    gNBAGCImageBase = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *doc = dirs.firstObject;
+    if (doc) {
+        strlcpy(gNBAGCStackPath,
+                [[doc stringByAppendingPathComponent:@"nbagc_stack.log"] UTF8String],
+                sizeof(gNBAGCStackPath));
+    }
+}
+
+// 沿 FP 链 unwind 最多 depth 层，把每个返回地址写进 out[]。
+// 只读寄存器与栈内存，不写任何字节。
+static int NBAGCUnwindFP(uintptr_t pc, uintptr_t fp, uintptr_t lr,
+                         uintptr_t *out, int maxDepth) {
+    int n = 0;
+    if (gNBAGCImageBase == 0) return 0;
+    uintptr_t textLo = 0x100000000 + gNBAGCImageBase;
+    uintptr_t textHi = textLo + gNBAGCTextSize;
+
+    // 第二帧用 pc（当前执行点），第三帧用 lr（直接调用者）
+    if (pc >= textLo && pc < textHi) { out[n++] = pc - gNBAGCImageBase; if (n >= maxDepth) return n; }
+    if (lr >= textLo && lr < textHi) { out[n++] = lr - gNBAGCImageBase; if (n >= maxDepth) return n; }
+
+    // AAPCS64: [fp] = 上一帧 fp, [fp+8] = 上一帧返回地址(lr)
+    for (int i = 0; i < 48 && fp > 0x100000 && n < maxDepth; i++) {
+        uintptr_t nextfp = 0, ret = 0;
+        vm_size_t outSz = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp,
+                              8, (vm_address_t)&nextfp, &outSz) != KERN_SUCCESS || outSz != 8) break;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(fp + 8),
+                              8, (vm_address_t)&ret, &outSz) != KERN_SUCCESS || outSz != 8) break;
+        if (nextfp <= fp) break;                 // FP 链必须单调递增
+        if (ret >= textLo && ret < textHi) {
+            out[n++] = ret - gNBAGCImageBase;
+            if (n >= maxDepth) break;
+        }
+        fp = nextfp;
+    }
+    return n;
+}
+
+static void *NBAGCSampleThread(void *arg) {
+    (void)arg;
+    uintptr_t frames[24];
+    // 每秒写一条采样摘要，避免文件暴涨；弹窗窗口内高频采样
+    while (gNBAGCSampling) {
+        usleep(8000);  // 8ms 一次
+        if (gNBAGCMainThread == MACH_PORT_NULL) break;
+        if (thread_suspend(gNBAGCMainThread) != KERN_SUCCESS) continue;
+
+        uintptr_t pc = 0, fp = 0, lr = 0;
+        arm_thread_state64_t state;
+        mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+        kern_return_t kr = thread_get_state(gNBAGCMainThread, ARM_THREAD_STATE64,
+                                            (thread_state_t)&state, &count);
+        if (kr == KERN_SUCCESS) {
+            pc = (uintptr_t)state.__pc;
+            fp = (uintptr_t)state.__fp;   // x29
+            lr = (uintptr_t)state.__lr;   // x30
+        }
+        int n = 0;
+        if (kr == KERN_SUCCESS) n = NBAGCUnwindFP(pc, fp, lr, frames, 24);
+        thread_resume(gNBAGCMainThread);
+
+        // 只记录"栈里出现 >=3 个主二进制帧"的样本 —— 弹窗/业务逻辑的典型特征，
+        // 过滤掉系统库深度调用（那类样本几乎不含我们关心的 __TEXT 帧）。
+        if (n >= 3 && gNBAGCStackPath[0]) {
+            FILE *sf = fopen(gNBAGCStackPath, "a");
+            if (sf) {
+                fprintf(sf, "%ld", (long)time(NULL));
+                for (int i = 0; i < n; i++) fprintf(sf, " %016lx", (unsigned long)frames[i]);
+                fputc('\n', sf);
+                fclose(sf);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void NBAGCInstallV10Sampler(void) {
+    NBAGCStackInit();
+    if (!gNBAGCStackPath[0]) {
+        NBAGCLog(@"%s v10 sampler: no Documents path, skip", kNBAGCTag);
+        return;
+    }
+    gNBAGCSampling = 1;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, NBAGCSampleThread, NULL);
+    pthread_attr_destroy(&attr);
+    NBAGCLog(@"%s v10 stack sampler STARTED rc=%d base=%#lx path=%s",
+             kNBAGCTag, rc, (unsigned long)gNBAGCImageBase, gNBAGCStackPath);
+}
+
 #pragma mark NSURLSession 追踪
 
 @interface NSURLSession (NBAGCTrace)
@@ -934,7 +1055,10 @@ static void NBAGCInstall(void) {
         // v7: 诊断探针 —— 通知中心 + GC 事件回调链（v8 修正了裸指针形参：setEventCallback:/invokeEventCallback:withData:/读 eventCallback 全部 void*，NC 只记游戏相关通知名）
         NBAGCInstallV7Probes();
 
-        NBAGCLog(@"installed. bundle=%@ (v8: probes void*-typed, filtered NC, no new __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
+        // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
+        NBAGCInstallV10Sampler();
+
+        NBAGCLog(@"installed. bundle=%@ (v10: fp-chain main-thread stack sampler -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
