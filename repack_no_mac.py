@@ -61,6 +61,8 @@ def main():
     ap.add_argument("output", help="输出 IPA 路径")
     ap.add_argument("--dylib", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "out", "NBAGC.dylib"))
     ap.add_argument("--load-path", default=None, help="默认 @executable_path/Frameworks/<dylib 文件名>")
+    ap.add_argument("--no-static-patch", action="store_true",
+                    help="跳过 patch_static.py（不写 6 个 ARCADEONLINE 会话状态 getter）")
     args = ap.parse_args()
 
     if not os.path.exists(args.dylib):

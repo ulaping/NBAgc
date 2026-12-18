@@ -549,9 +549,7 @@ static void NBAGCInstall(void) {
         NBAGCSwizzleInstanceMethod(lb, "loadScoresWithCompletionHandler:", (IMP)nb_hook_loadScores, NULL);
         NBAGCSwizzleClassMethod(lb, "loadLeaderboardsWithCompletionHandler:", (IMP)nb_hook_loadLeaderboards, NULL);
 
-        NBAGCForceArcadeOnlineSession();
-
-        NBAGCLog(@"installed. bundle=%@", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v4: no runtime __TEXT patch)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 

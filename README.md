@@ -204,3 +204,37 @@ v3 做的事（`NBAGC.m` 里 `NBAGCForceArcadeOnlineSession`）：
 - 运行时用 `vm_protect(VM_PROT_COPY|WRITE)` 改 `__TEXT` 页，改完 `sys_icache_invalidate` 并恢复 `R|X`。
 - 另 swizzle `-[NSURLSession dataTaskWithRequest:completionHandler:]`，把请求/响应写到 `Documents/nbagc_trace.log`（同时 NSLog）。
 - `repack_no_mac.py` 会在临时副本的 `Info.plist` 补 `UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`，方便在系统「文件」App 里直接拿日志。
+
+---
+
+## 8. v4：撤掉运行时改代码页，改成打包期静态补丁
+
+v3 在真机（iPhone OS 27.2.1）上安装后启动即闪退。崩溃日志：
+
+```text
+termination.namespace = CODESIGNING
+termination.indicator = Invalid Page
+ktriageinfo = VM - (arg = 0x0) Failed to fault in a page with execute permissions
+NBAGCPatchBoolRet, symbolLocation 208
+```
+
+根因：运行期 `vm_protect(VM_PROT_WRITE|VM_PROT_COPY)` 改主二进制 `__TEXT` 代码页，
+iOS 的代码签名页校验（AMFI）当场判定页哈希失效，直接 SIGKILL。
+
+v4 改法：
+
+- `NBAGC.m` 删掉 `NBAGCPatchBoolRet` / `NBAGCForceArcadeOnlineSession` 及 `mach`/`sys_icache_invalidate` 相关代码；
+  运行时不再写任何代码页。保留：Game Center 全量绕过（v2 已真机验证不崩）+ `NSURLSession` 追踪日志。
+- 新增 `patch_static.py`：打包阶段直接改主二进制里 6 个 getter 的前两条指令
+  （`mov w0,#0/1 ; ret`）。改完的内容由安装器重签时重新计算签名，运行时不再触碰 `__TEXT`。
+- `repack_no_mac.py` 在 `add_loadcmd` 之后自动调用 `patch_static.apply()`；加 `--no-static-patch` 可跳过。
+
+```bash
+python NBAGC/repack_no_mac.py "F:\ios.zip\ios\ios\NBA 2K27_ipa_contents" "E:\NBA2K27_NBAGC_v4.ipa"
+# 输出应包含：
+# [+] IsSessionValidWithId  @0x256e3b4  9bd57f6 a9014ff4 -> 52800020 d65f03c0 ...
+# [=] patch_static done: patched=6 already=0 failed=0
+```
+
+日志仍然是 `Documents/nbagc_trace.log`（`UIFileSharingEnabled` 已开，可在「文件」App → NBA 2K27 里直接取出）。
+
