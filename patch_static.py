@@ -48,6 +48,9 @@ CPU_TYPE_ARM64 = 0x0100000C
 MOV_W0_1 = 0x52800020  # mov w0, #1
 MOV_W0_0 = 0x52800000  # mov w0, #0
 RET = 0xD65F03C0       # ret
+# v9: AUTHENTICATED handler 里状态位置位指令
+ORR_X10_X9_1 = 0xB240012A  # orr x10, x9, #1
+ORR_X10_X9_3 = 0xB240052A  # orr x10, x9, #3  (bit0|bit1)
 
 # 名字, 虚拟地址(主二进制未滑动的 vmaddr), 返回值
 #   1 / 0 -> mov w0,#1/0 ; ret
@@ -67,6 +70,12 @@ TARGETS = [
     ("VCONLINE_GC_MANAGER_showDashboardView",   0x1001AC15C, None),
     ("GC_MANAGER_showLeaderboardView",          0x102934844, None),
     ("GC_MANAGER_showMatchmakerView",           0x1029363B4, None),
+    # v9: AUTHENTICATED handler 0x10293ba68 内的状态字置位指令。
+    # 0x10eb9b000+0x6c 的 bit0=GC认证、bit1=身份签名。原版只置 bit0，
+    # 在线状态机多处要求 bit0&&bit1 -> 恒假 -> 主用户无效 -> 弹登录框。
+    # 这里改成同时置 bit0|bit1，让假认证同时点亮两个标志。
+    # 三项元组: (name, va, (expect_word, want_word)) 走"精确单指令替换"分支。
+    ("GC_AUTH_set_bit0_bit1", 0x10293BD84, (ORR_X10_X9_1, ORR_X10_X9_3)),
 ]
 
 
@@ -155,7 +164,19 @@ def apply(path, show=True, targets=None, dry_run=False):
                     failed += 1
                     continue
                 cur = struct.unpack("<IIII", raw)
-                if ret_true is None:
+                # 三元组模式: ret_true 是 (expect_word, want_word)，精确单指令替换 + 严格校验
+                if isinstance(ret_true, tuple):
+                    expect_word, want_word = ret_true
+                    want = (want_word,)
+                    expect = (expect_word,)
+                    desc = "%08x -> %08x" % (expect_word, want_word)
+                    if cur[0] != expect_word:
+                        # 既不是原值也不是目标值 -> 地址对不上，拒绝写，避免改错位置
+                        print("[!] %-34s UNEXPECTED @%#x  got=%08x expect=%08x (skip)" % (
+                            name, foff, cur[0], expect_word))
+                        failed += 1
+                        continue
+                elif ret_true is None:
                     want = (RET,)
                     desc = "ret"
                 else:
