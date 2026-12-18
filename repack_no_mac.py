@@ -95,6 +95,18 @@ def main():
     print("[+] bundle = %s, executable = %s, version = %s" % (
         info.get("CFBundleIdentifier"), info.get("CFBundleExecutable"), info.get("CFBundleShortVersionString")))
 
+    # 打开 Documents 可见（"文件"App 里能看到 nbagc_trace.log）
+    try:
+        if not info.get("UIFileSharingEnabled"):
+            info_path = os.path.join(app_dir, "Info.plist")
+            info["UIFileSharingEnabled"] = True
+            info["LSSupportsOpeningDocumentsInPlace"] = True
+            with open(info_path, "wb") as f:
+                plistlib.dump(info, f)
+            print("[+] enabled UIFileSharingEnabled / LSSupportsOpeningDocumentsInPlace in Info.plist")
+    except Exception as e:
+        print("[!] Info.plist patch skipped: %s" % e)
+
     dylib_name = os.path.basename(args.dylib)
     load_path = args.load_path or ("@executable_path/Frameworks/%s" % dylib_name)
 

@@ -24,6 +24,14 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <libkern/OSCacheControl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
 
 static const char *kNBAGCTag = "[NBAGC]";
 
@@ -310,6 +318,155 @@ static void nb_hook_loadScores(id self, SEL _cmd, void (^completion)(NSArray *, 
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil); });
 }
 
+#pragma mark - v3：强制 ARCADEONLINE 会话状态 + 网络追踪
+
+// 说明：
+//   1) 游戏进入主菜单前走 ARCADEONLINESERVICE_COMPONENT 的会话校验，服务器在 fake GC 身份下会回 403，
+//      脚本层据此弹“无法连接服务器”。下面直接把脚本层会查询的几个事件函数改成常量返回：
+//        IsSessionValid / HasVerifiedSession / IsAppAttestPassed / IsGameCenterAuthenticated /
+//        IsGameCenterAllowedAge -> true
+//        GetIsSessionDisabled -> false
+//   2) 同一条链路里还有 NSURLSession 请求，顺手把 URL/状态码写到 Documents/nbagc_trace.log，
+//      出问题可以直接从“文件”App 里取日志。
+
+static const uint64_t kNBAGCIsSessionValidVMA            = 0x10256E3B4ULL;
+static const uint64_t kNBAGCHasVerifiedSessionVMA        = 0x10256E7D4ULL;
+static const uint64_t kNBAGCIsAppAttestPassedVMA         = 0x10256E4BCULL;
+static const uint64_t kNBAGCIsGameCenterAuthenticatedVMA = 0x10256E16CULL;
+static const uint64_t kNBAGCIsGameCenterAllowedAgeVMA    = 0x10256E2ACULL;
+static const uint64_t kNBAGCGetIsSessionDisabledVMA      = 0x10256E8DCULL;
+
+static char gNBAGCTracePath[1024];
+
+static void NBAGCTraceInitPath(void) {
+    if (gNBAGCTracePath[0]) return;
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *doc = dirs.firstObject;
+    if (doc) {
+        strlcpy(gNBAGCTracePath, [[doc stringByAppendingPathComponent:@"nbagc_trace.log"] UTF8String],
+                sizeof(gNBAGCTracePath));
+    }
+}
+
+static void NBAGCLog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"%s %@", kNBAGCTag, msg);
+    NBAGCTraceInitPath();
+    if (!gNBAGCTracePath[0]) return;
+    FILE *fp = fopen(gNBAGCTracePath, "a");
+    if (!fp) return;
+    // 超过 1.5MB 直接清空重来，防止无限增长
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    if (sz > 1536 * 1024) {
+        fclose(fp);
+        fp = fopen(gNBAGCTracePath, "w");
+        if (!fp) return;
+    }
+    fprintf(fp, "%s %s\n", [[NSDate date] description].UTF8String, msg.UTF8String);
+    fclose(fp);
+}
+
+static uintptr_t NBAGCMainSlide(void) {
+    static uintptr_t slide = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+        slide = (uintptr_t)hdr - (uintptr_t)0x100000000ULL;
+    });
+    return slide;
+}
+
+// 把函数开头两条指令换成 `mov w0, #imm; ret`（bool 返回）
+static void NBAGCPatchBoolRet(uint64_t vmaddr, BOOL retTrue, const char *name) {
+    uintptr_t addr = (uintptr_t)(vmaddr + NBAGCMainSlide());
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 0x4000;
+    uintptr_t page = addr & ~((uintptr_t)ps - 1);
+    vm_size_t span = (vm_size_t)(addr - page) + 8;
+    span = (span + (vm_size_t)ps - 1) & ~((vm_size_t)ps - 1);
+
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, span, false,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        NBAGCLog(@"patch %s vm_protect failed kr=%d addr=%#lx", name, kr, (unsigned long)addr);
+        return;
+    }
+    uint32_t before = *(volatile uint32_t *)addr;
+    uint32_t insns[2] = { retTrue ? 0x52800020u : 0x52800000u, 0xD65F03C0u }; // mov w0,#1/0 ; ret
+    memcpy((void *)addr, insns, sizeof(insns));
+    __builtin___clear_cache((char *)addr, (char *)(addr + 8));
+    sys_icache_invalidate((void *)addr, 8);
+    vm_protect(mach_task_self(), (vm_address_t)page, span, false, VM_PROT_READ | VM_PROT_EXECUTE);
+    NBAGCLog(@"patched %-34s @ %#lx  %#x -> mov w0,#%d; ret", name, (unsigned long)addr, before, retTrue ? 1 : 0);
+}
+
+static void NBAGCForceArcadeOnlineSession(void) {
+    NBAGCLog(@"slide=%#lx base=%p", (unsigned long)NBAGCMainSlide(), _dyld_get_image_header(0));
+    NBAGCPatchBoolRet(kNBAGCIsSessionValidVMA,            YES, "IsSessionValidWithId");
+    NBAGCPatchBoolRet(kNBAGCHasVerifiedSessionVMA,        YES, "HasVerifiedSessionWithId");
+    NBAGCPatchBoolRet(kNBAGCIsAppAttestPassedVMA,         YES, "IsAppAttestPassedWithId");
+    NBAGCPatchBoolRet(kNBAGCIsGameCenterAuthenticatedVMA, YES, "IsGameCenterAuthenticatedWithId");
+    NBAGCPatchBoolRet(kNBAGCIsGameCenterAllowedAgeVMA,    YES, "IsGameCenterAllowedAgeWithId");
+    NBAGCPatchBoolRet(kNBAGCGetIsSessionDisabledVMA,      NO,  "GetIsSessionDisabledWithId");
+}
+
+#pragma mark NSURLSession 追踪
+
+@interface NSURLSession (NBAGCTrace)
+@end
+
+@implementation NSURLSession (NBAGCTrace)
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class c = objc_getClass("NSURLSession");
+        if (!c) return;
+        SEL orig = sel_registerName("dataTaskWithRequest:completionHandler:");
+        SEL mine = sel_registerName("nbagc_dataTaskWithRequest:completionHandler:");
+        Method m1 = class_getInstanceMethod(c, orig);
+        Method m2 = class_getInstanceMethod(c, mine);
+        if (m1 && m2) {
+            method_exchangeImplementations(m1, m2);
+            NSLog(@"%s NSURLSession dataTaskWithRequest:completionHandler: swizzled", kNBAGCTag);
+        } else {
+            NSLog(@"%s NSURLSession swizzle skipped (m1=%p m2=%p)", kNBAGCTag, m1, m2);
+        }
+    });
+}
+
+- (NSURLSessionDataTask *)nbagc_dataTaskWithRequest:(NSURLRequest *)request
+                                  completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    NSURL *url = request.URL;
+    NSString *method = request.HTTPMethod ?: @"GET";
+    NSData *body = request.HTTPBody;
+    if (body.length > 512) body = [body subdataWithRange:NSMakeRange(0, 512)];
+    NBAGCLog(@"REQ %@ %@ body(%lu)=%@", method, url.absoluteString,
+             (unsigned long)(request.HTTPBody ? request.HTTPBody.length : 0),
+             body.length ? (id)body : (id)@"");
+    if (!completionHandler) {
+        return [self nbagc_dataTaskWithRequest:request completionHandler:nil];
+    }
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger code = -1;
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            code = [(NSHTTPURLResponse *)response statusCode];
+        }
+        NSData *head = data.length > 256 ? [data subdataWithRange:NSMakeRange(0, 256)] : data;
+        NBAGCLog(@"RSP %@ -> status=%ld len=%lu err=%@ head=%@",
+                 url.absoluteString, (long)code, (unsigned long)data.length, error,
+                 head.length ? (id)head : (id)@"");
+        completionHandler(data, response, error);
+    };
+    return [self nbagc_dataTaskWithRequest:request completionHandler:wrapped];
+}
+
+@end
+
 #pragma mark - 安装
 
 static void NBAGCSwizzleClassMethod(Class cls, const char *name, IMP newImp, IMP *outOld) {
@@ -392,7 +549,9 @@ static void NBAGCInstall(void) {
         NBAGCSwizzleInstanceMethod(lb, "loadScoresWithCompletionHandler:", (IMP)nb_hook_loadScores, NULL);
         NBAGCSwizzleClassMethod(lb, "loadLeaderboardsWithCompletionHandler:", (IMP)nb_hook_loadLeaderboards, NULL);
 
-        NSLog(@"%s installed. bundle=%@", kNBAGCTag, [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCForceArcadeOnlineSession();
+
+        NBAGCLog(@"installed. bundle=%@", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
