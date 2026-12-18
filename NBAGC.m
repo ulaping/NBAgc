@@ -609,32 +609,68 @@ static int NBAGCUnwindFP(uintptr_t pc, uintptr_t fp, uintptr_t lr,
     return n;
 }
 
+// v10c：不依赖 FP 链，直接扫描主线程栈内存。
+// 即使业务函数编译时用了 -fomit-frame-pointer，返回地址仍然保存在栈上。
+// 这能绕过 v10 的 FP 链断裂问题，抓到真正的业务函数地址。
+static int NBAGCScanStack(uintptr_t pc, uintptr_t sp, uintptr_t lr,
+                          uintptr_t *out, int maxDepth) {
+    int n = 0;
+    if (gNBAGCImageBase == 0) return 0;
+    uintptr_t textLo = 0x100000000 + gNBAGCImageBase;
+    uintptr_t textHi = textLo + gNBAGCTextSize;
+
+    if (pc >= textLo && pc < textHi) { out[n++] = pc - gNBAGCImageBase; if (n >= maxDepth) return n; }
+    if (lr >= textLo && lr < textHi) { out[n++] = lr - gNBAGCImageBase; if (n >= maxDepth) return n; }
+
+    // 从 SP 开始扫 32KB 栈内存。栈上保存所有调用者的返回地址，
+    // 即使没有 FP 链也能找到真实业务函数。
+    enum { STACK_SCAN_BYTES = 32768 };
+    uint8_t buf[STACK_SCAN_BYTES];
+    vm_size_t outSz = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)sp,
+                                         sizeof(buf), (vm_address_t)buf, &outSz);
+    if (kr != KERN_SUCCESS || outSz < 16) return n;
+    int words = (int)(outSz / 8);
+    for (int i = 0; i < words && n < maxDepth; i++) {
+        uintptr_t v = 0;
+        memcpy(&v, buf + i * 8, 8);
+        if (v < textLo || v >= textHi) continue;
+        uintptr_t va = v - gNBAGCImageBase;
+        int dup = 0;
+        for (int j = 0; j < n; j++) {
+            if (out[j] == va) { dup = 1; break; }
+        }
+        if (!dup) out[n++] = va;
+    }
+    return n;
+}
+
 static void *NBAGCSampleThread(void *arg) {
     (void)arg;
-    uintptr_t frames[24];
-    // 每秒写一条采样摘要，避免文件暴涨；弹窗窗口内高频采样
+    uintptr_t frames[48];
+    // v10c：栈扫描不依赖 FP 链；20ms 一次，控制日志量
     while (gNBAGCSampling) {
-        usleep(8000);  // 8ms 一次
+        usleep(20000);  // 20ms 一次
         if (gNBAGCMainThread == MACH_PORT_NULL) break;
         if (thread_suspend(gNBAGCMainThread) != KERN_SUCCESS) continue;
 
-        uintptr_t pc = 0, fp = 0, lr = 0;
+        uintptr_t pc = 0, sp = 0, lr = 0;
         nb_arm_thread_state64_t state;
         mach_msg_type_number_t count = NB_ARM_THREAD_STATE64_COUNT;
         kern_return_t kr = thread_get_state(gNBAGCMainThread, NB_ARM_THREAD_STATE64,
                                             (thread_state_t)&state, &count);
         if (kr == KERN_SUCCESS) {
             pc = (uintptr_t)state.__pc;
-            fp = (uintptr_t)state.__fp;   // x29
+            sp = (uintptr_t)state.__sp;
             lr = (uintptr_t)state.__lr;   // x30
         }
         int n = 0;
-        if (kr == KERN_SUCCESS) n = NBAGCUnwindFP(pc, fp, lr, frames, 24);
+        if (kr == KERN_SUCCESS) n = NBAGCScanStack(pc, sp, lr, frames, 48);
         thread_resume(gNBAGCMainThread);
 
-        // 只记录"栈里出现 >=3 个主二进制帧"的样本 —— 弹窗/业务逻辑的典型特征，
-        // 过滤掉系统库深度调用（那类样本几乎不含我们关心的 __TEXT 帧）。
-        if (n >= 3 && gNBAGCStackPath[0]) {
+        // v10c：栈扫描不依赖 FP 链，至少 1 个主二进制地址就记录。
+        // 每样本最多 48 个去重 VA，20ms 一次，1 分钟约 2-3MB。
+        if (n >= 1 && gNBAGCStackPath[0]) {
             FILE *sf = fopen(gNBAGCStackPath, "a");
             if (sf) {
                 fprintf(sf, "%ld", (long)time(NULL));
@@ -1071,7 +1107,7 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v10: fp-chain main-thread stack sampler -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v10c: stack-memory scanner, no FP dependency -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
