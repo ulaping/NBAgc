@@ -30,6 +30,7 @@
 #include <mach/mach.h>
 #include <mach/thread_act.h>
 #include <mach/vm_map.h>
+#include <mach/vm_region.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -575,11 +576,19 @@ static volatile int gNBAGCStatWrites = 0;
 static volatile int gNBAGCStatReadFail = 0;
 static IMP gOrig_sendEvent = NULL;
 
+// v14：弹窗文案内存扫描 —— 每次触摸后 3 秒（burst 结束、画面静置时）在独立线程
+// 扫可写内存找本地化文案（UTF-8 / UTF-16LE 的「请登录」「以继续」），再反查引用它的
+// 指针并 dump 周边结构。找到的是运行时对象（对话面板/文本控件），用于静态定位弹窗函数。
+static volatile long gNBAGCScanAt = 0;     // epoch 秒；>0 表示计划在该时刻扫描
+static volatile int gNBAGCScansDone = 0;   // 已完成扫描次数（上限 4）
+static volatile int gNBAGCScanBusy = 0;
+
 static void nb_touch_sendEvent(id self, SEL _cmd, UIEvent *event) {
     if (event && event.type == UIEventTypeTouches) {
         NSSet *touches = [event allTouches];
         int seq = __sync_add_and_fetch(&gNBAGCBurstSeq, 1);
         gNBAGCBurst = 600;   // v13: 600 轮 × 1ms ≈ 600ms 高速采样
+        if (gNBAGCScansDone < 4) gNBAGCScanAt = (long)time(NULL) + 3;  // v14: 3s 后内存文本扫描
         NBAGCLog(@"TOUCH sendEvent touches=%lu -> burst#%d 600ms", (unsigned long)touches.count, seq);
     }
     if (gOrig_sendEvent) ((void (*)(id, SEL, UIEvent *))gOrig_sendEvent)(self, _cmd, event);
@@ -811,6 +820,252 @@ static void *NBAGCSampleThread(void *arg) {
     return NULL;
 }
 
+#pragma mark - v14：弹窗文案内存扫描（只读，不改任何内存）
+
+typedef struct {
+    const char *tag;
+    const uint8_t *pat;
+    int len;
+} nb_pat_t;
+
+typedef struct {
+    int tag;
+    uintptr_t addr;
+    uintptr_t rbase;
+    uintptr_t rsize;
+} nb_strhit_t;
+
+// 「请登录」UTF-8 / UTF-16LE；「以继续」UTF-8 / UTF-16LE；英文兜底
+static const uint8_t kNBPatZh8Login[]  = {0xe8,0xaf,0xb7,0xe7,0x99,0xbb,0xe5,0xbd,0x95};
+static const uint8_t kNBPatZh8Jixu[]   = {0xe4,0xbb,0xa5,0xe7,0xbb,0xa7,0xe7,0xbb,0xad};
+static const uint8_t kNBPatZh16Login[] = {0xf7,0x8b,0x7b,0x76,0x55,0x5f};
+static const uint8_t kNBPatZh16Jixu[]  = {0xe5,0x4e,0xe7,0x7e,0xed,0x7e};
+
+static const nb_pat_t kNBScanPats[] = {
+    {"zh8-login",  kNBPatZh8Login,  9},
+    {"zh8-jixu",   kNBPatZh8Jixu,   9},
+    {"zh16-login", kNBPatZh16Login, 6},
+    {"zh16-jixu",  kNBPatZh16Jixu,  6},
+    {"en-please",  (const uint8_t *)"Please sign in to Game Center", 29},
+    {"en-signin",  (const uint8_t *)"sign in to Game Center", 22},
+};
+#define NB_SCAN_NPAT ((int)(sizeof(kNBScanPats) / sizeof(kNBScanPats[0])))
+#define NB_SCAN_MAXHITS 48
+#define NB_SCAN_MAXPTR 48
+
+static int nb_scan_match(const uint8_t *buf, size_t n, uintptr_t base,
+                         nb_strhit_t *hits, int *nhits, uintptr_t rbase, uintptr_t rsize) {
+    for (int pi = 0; pi < NB_SCAN_NPAT && *nhits < NB_SCAN_MAXHITS; pi++) {
+        const uint8_t *pat = kNBScanPats[pi].pat;
+        int pl = kNBScanPats[pi].len;
+        if ((size_t)pl > n) continue;
+        size_t limit = n - (size_t)pl;
+        size_t i = 0;
+        while (i <= limit && *nhits < NB_SCAN_MAXHITS) {
+            const uint8_t *p = memchr(buf + i, pat[0], limit - i + 1);
+            if (!p) break;
+            size_t off = (size_t)(p - buf);
+            if (memcmp(p, pat, (size_t)pl) == 0) {
+                uintptr_t a = base + off;
+                int dup = 0;
+                for (int h = 0; h < *nhits; h++) {
+                    if (hits[h].addr == a) { dup = 1; break; }
+                }
+                if (!dup) {
+                    hits[*nhits].tag = pi;
+                    hits[*nhits].addr = a;
+                    hits[*nhits].rbase = rbase;
+                    hits[*nhits].rsize = rsize;
+                    (*nhits)++;
+                }
+            }
+            i = off + 1;
+        }
+    }
+    return *nhits;
+}
+
+static void nb_log_ctx(int idx, uintptr_t addr, int back, int len) {
+    if (addr < (uintptr_t)back) return;
+    uintptr_t lo = addr - (uintptr_t)back;
+    uint8_t tmp[192];
+    if (len > (int)sizeof(tmp)) len = (int)sizeof(tmp);
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)lo, (vm_size_t)len,
+                          (vm_address_t)tmp, &got) != KERN_SUCCESS || got == 0) return;
+    char hex[420];
+    int pos = 0;
+    for (vm_size_t i = 0; i < got && pos < (int)sizeof(hex) - 3; i++) {
+        pos += snprintf(hex + pos, sizeof(hex) - (size_t)pos, "%02x", tmp[i]);
+    }
+    hex[pos] = 0;
+    NBAGCLog(@"v14 CTX#%d @%#lx hex=%s", idx, (unsigned long)lo, hex);
+}
+
+static void nb_dump_window(const char *tag, int idx, uintptr_t site, int before, int after) {
+    int nw = before + 1 + after;
+    if (nw > 32) nw = 32;
+    if (site < (uintptr_t)(before * 8)) return;
+    uintptr_t lo = site - (uintptr_t)(before * 8);
+    uint64_t w[32];
+    memset(w, 0, sizeof(w));
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)lo, (vm_size_t)(nw * 8),
+                          (vm_address_t)w, &got) != KERN_SUCCESS || got == 0) return;
+    int cnt = (int)(got / 8);
+    char line[600];
+    int pos = 0;
+    for (int i = 0; i < cnt && pos < 500; i++) {
+        pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%016llx ",
+                        (unsigned long long)w[i]);
+    }
+    line[pos] = 0;
+    NBAGCLog(@"v14 %s#%d site=%#lx base=%#lx nw=%d words=%s", tag, idx,
+             (unsigned long)site, (unsigned long)lo, cnt, line);
+    char anno[420];
+    int ap = 0;
+    uint64_t slide = (uint64_t)gNBAGCImageBase;
+    for (int i = 0; i < cnt && ap < 340; i++) {
+        uint64_t v = w[i];
+        if (v >= 0x100000000ULL + slide && v < 0x10f47c000ULL + slide) {
+            ap += snprintf(anno + ap, sizeof(anno) - (size_t)ap, "[%d]=%#llx ",
+                           i, (unsigned long long)(v - slide));
+        }
+    }
+    if (ap > 0) NBAGCLog(@"v14 %s#%d anno %s", tag, idx, anno);
+}
+
+static void NBAGCMemScanRun(int idx) {
+    time_t t0 = time(NULL);
+    NBAGCLog(@"v14 MEMSCAN#%d start", idx);
+    nb_strhit_t *hits = (nb_strhit_t *)calloc(NB_SCAN_MAXHITS, sizeof(nb_strhit_t));
+    if (!hits) { NBAGCLog(@"v14 MEMSCAN#%d alloc fail", idx); return; }
+    int nhits = 0;
+    enum { CH = 256 * 1024, MAXPAT = 40 };
+    uint8_t *rd = (uint8_t *)malloc(CH);
+    uint8_t *buf = (uint8_t *)malloc(CH + MAXPAT);
+    if (!rd || !buf) {
+        free(rd); free(buf); free(hits);
+        NBAGCLog(@"v14 MEMSCAN#%d buf alloc fail", idx);
+        return;
+    }
+
+    // Pass 1：扫所有可写可读区域的字符串命中
+    int nreg = 0;
+    size_t scanned = 0;
+    vm_address_t addr = 0;
+    for (;;) {
+        vm_size_t vsize = 0;
+        struct vm_region_basic_info_64 info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &vsize,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || vsize == 0) break;
+        if ((info.protection & VM_PROT_WRITE) && (info.protection & VM_PROT_READ)) {
+            nreg++;
+            uintptr_t a = (uintptr_t)addr;
+            uintptr_t end = a + (uintptr_t)vsize;
+            size_t tail = 0;
+            while (a < end && nhits < NB_SCAN_MAXHITS) {
+                size_t want = (size_t)(end - a);
+                if (want > CH) want = CH;
+                vm_size_t got = 0;
+                kern_return_t r2 = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
+                                                     want, (vm_address_t)rd, &got);
+                if (r2 != KERN_SUCCESS || got == 0) break;
+                if (tail) memcpy(buf, buf + CH + MAXPAT - tail, tail); // 上块尾部（保存在 buf 尾）
+                memcpy(buf + tail, rd, got);
+                nb_scan_match(buf, tail + got, a - tail, hits, &nhits, (uintptr_t)addr, (uintptr_t)vsize);
+                size_t tot = tail + got;
+                size_t keep = (tot >= MAXPAT - 1) ? (size_t)(MAXPAT - 1) : tot;
+                if (keep) memmove(buf + CH + MAXPAT - keep, buf + tot - keep, keep);
+                tail = keep;
+                scanned += got;
+                a += got;
+            }
+        }
+        addr += vsize;
+    }
+    NBAGCLog(@"v14 MEMSCAN#%d pass1 regions=%d scanned_MB=%.1f hits=%d", idx, nreg,
+             scanned / 1048576.0, nhits);
+    for (int h = 0; h < nhits; h++) {
+        NBAGCLog(@"v14 STRHIT#%d.%d tag=%s addr=%#lx region=%#lx+%#lx", idx, h,
+                 kNBScanPats[hits[h].tag].tag, (unsigned long)hits[h].addr,
+                 (unsigned long)hits[h].rbase, (unsigned long)hits[h].rsize);
+        nb_log_ctx(idx, hits[h].addr, 48, 144);
+    }
+
+    // Pass 2：扫 8 字节对齐字，找指向命中串（含 ±24 偏移）的指针；每个指针点 dump ±(8/8) 个字
+    int nptr = 0;
+    if (nhits > 0) {
+        addr = 0;
+        for (;;) {
+            vm_size_t vsize = 0;
+            struct vm_region_basic_info_64 info;
+            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj = MACH_PORT_NULL;
+            kern_return_t kr = vm_region_64(mach_task_self(), &addr, &vsize,
+                                            VM_REGION_BASIC_INFO_64,
+                                            (vm_region_info_t)&info, &cnt, &obj);
+            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+            if (kr != KERN_SUCCESS || vsize == 0) break;
+            if ((info.protection & VM_PROT_WRITE) && (info.protection & VM_PROT_READ)) {
+                uintptr_t a = (uintptr_t)addr;
+                uintptr_t end = a + (uintptr_t)vsize;
+                while (a < end && nptr < NB_SCAN_MAXPTR) {
+                    size_t want = (size_t)(end - a);
+                    if (want > CH) want = CH;
+                    vm_size_t got = 0;
+                    kern_return_t r2 = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
+                                                         want, (vm_address_t)rd, &got);
+                    if (r2 != KERN_SUCCESS || got == 0) break;
+                    uintptr_t q = (a + 7) & ~(uintptr_t)7;
+                    for (; q + 8 <= a + got && nptr < NB_SCAN_MAXPTR; q += 8) {
+                        uint64_t v = 0;
+                        memcpy(&v, rd + (q - a), 8);
+                        if (v < 0x100000000ULL) continue;
+                        for (int h = 0; h < nhits; h++) {
+                            uint64_t ha = (uint64_t)hits[h].addr;
+                            if (v + 24 >= ha && v <= ha + 24) {
+                                NBAGCLog(@"v14 PTRHIT#%d.%d str#%d addr=%#lx site=%#lx delta=%lld",
+                                         idx, nptr, h, (unsigned long)ha,
+                                         (unsigned long)q, (long long)(v - ha));
+                                nb_dump_window("PTRWIN", idx, (uintptr_t)q, 8, 8);
+                                nptr++;
+                                break;
+                            }
+                        }
+                    }
+                    a += got;
+                }
+            }
+            addr += vsize;
+        }
+    }
+    NBAGCLog(@"v14 MEMSCAN#%d done hits=%d ptrhits=%d elapsed=%lds",
+             idx, nhits, nptr, (long)(time(NULL) - t0));
+    free(rd); free(buf); free(hits);
+}
+
+static void *NBAGCMemScanThread(void *arg) {
+    (void)arg;
+    for (;;) {
+        long at = gNBAGCScanAt;
+        if (at > 0 && time(NULL) >= at && gNBAGCScansDone < 4 && !gNBAGCScanBusy) {
+            gNBAGCScanAt = 0;
+            gNBAGCScanBusy = 1;
+            int idx = ++gNBAGCScansDone;
+            NBAGCMemScanRun(idx);
+            gNBAGCScanBusy = 0;
+        }
+        usleep(200000);
+    }
+    return NULL;
+}
+
 static void NBAGCInstallV10Sampler(void) {
     NBAGCStackInit();
     if (!gNBAGCStackPath[0]) {
@@ -827,16 +1082,23 @@ static void NBAGCInstallV10Sampler(void) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     int rc = pthread_create(&th, &attr, NBAGCSampleThread, NULL);
     pthread_attr_destroy(&attr);
-    NBAGCLog(@"%s v13 all-thread sampler STARTED rc=%d base=%#lx path=%s",
+    NBAGCLog(@"%s v14 all-thread sampler STARTED rc=%d base=%#lx path=%s",
              kNBAGCTag, rc, (unsigned long)gNBAGCImageBase, gNBAGCStackPath);
+
+    pthread_t mth;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int mrc = pthread_create(&mth, &attr, NBAGCMemScanThread, NULL);
+    pthread_attr_destroy(&attr);
+    NBAGCLog(@"%s v14 memscan thread STARTED rc=%d", kNBAGCTag, mrc);
 
     // v12：触摸锚点 —— swizzle -[UIApplication sendEvent:]，记录每次触摸时间并触发高速采样
     Class appCls = objc_getClass("UIApplication");
     if (appCls) {
         NBAGCSwizzleInstanceMethod(appCls, "sendEvent:", (IMP)nb_touch_sendEvent, &gOrig_sendEvent);
-        NBAGCLog(@"%s v13 UIApplication sendEvent: swizzled orig=%p", kNBAGCTag, gOrig_sendEvent);
+        NBAGCLog(@"%s v14 UIApplication sendEvent: swizzled orig=%p", kNBAGCTag, gOrig_sendEvent);
     } else {
-        NBAGCLog(@"%s v13 UIApplication class not found", kNBAGCTag);
+        NBAGCLog(@"%s v14 UIApplication class not found", kNBAGCTag);
     }
 }
 
@@ -1247,7 +1509,7 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v13: 600ms burst + numbered touch + x0-x3 snapshot)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v14: v13 sampler + dialog-text memory scan)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
