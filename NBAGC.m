@@ -1054,7 +1054,8 @@ static void nb_v15_isa_probe(const char *lvl, int idx, int rid, uintptr_t site, 
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8,
                               (vm_address_t)&w, &got) != KERN_SUCCESS || got != 8) continue;
         if (!nb_v15_is_cls((uintptr_t)w)) continue;
-        const char *cn = class_getName((Class)(uintptr_t)w);
+        void *isap = (void *)(uintptr_t)w;
+        const char *cn = class_getName((__bridge Class)isap);
         NBAGCLog(@"v15 ISA %s#%d.%d site=%#lx val=%#lx obj=%#lx isa=%#lx ofs=%d cls=%s",
                  lvl, idx, rid, (unsigned long)site, (unsigned long)val,
                  (unsigned long)a, (unsigned long)w, back, cn ? cn : "?");
