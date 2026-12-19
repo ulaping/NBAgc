@@ -801,20 +801,20 @@ static void *NBAGCSampleThread(void *arg) {
         if (now != lastStatSec) {
             lastStatSec = now;
             if ((now % 5) == 0) {
-                NBAGCLog(@"%s v12 sampler stats: rounds=%d writes=%d readfail=%d burst_left=%d",
+                NBAGCLog(@"%s v13 sampler stats: rounds=%d writes=%d readfail=%d burst_left=%d",
                          kNBAGCTag, gNBAGCStatRounds, gNBAGCStatWrites,
                          gNBAGCStatReadFail, gNBAGCBurst);
             }
         }
     }
-    if (stopped) NBAGCLog(@"%s v12 sampler: stack log hit 24MB cap, stopped", kNBAGCTag);
+    if (stopped) NBAGCLog(@"%s v13 sampler: stack log hit 24MB cap, stopped", kNBAGCTag);
     return NULL;
 }
 
 static void NBAGCInstallV10Sampler(void) {
     NBAGCStackInit();
     if (!gNBAGCStackPath[0]) {
-        NBAGCLog(@"%s v12 sampler: no Documents path, skip", kNBAGCTag);
+        NBAGCLog(@"%s v13 sampler: no Documents path, skip", kNBAGCTag);
         return;
     }
     gNBAGCSampling = 1;
@@ -827,7 +827,7 @@ static void NBAGCInstallV10Sampler(void) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     int rc = pthread_create(&th, &attr, NBAGCSampleThread, NULL);
     pthread_attr_destroy(&attr);
-    NBAGCLog(@"%s v12 all-thread sampler STARTED rc=%d base=%#lx path=%s",
+    NBAGCLog(@"%s v13 all-thread sampler STARTED rc=%d base=%#lx path=%s",
              kNBAGCTag, rc, (unsigned long)gNBAGCImageBase, gNBAGCStackPath);
 
     // v12：触摸锚点 —— swizzle -[UIApplication sendEvent:]，记录每次触摸时间并触发高速采样
@@ -836,7 +836,7 @@ static void NBAGCInstallV10Sampler(void) {
         NBAGCSwizzleInstanceMethod(appCls, "sendEvent:", (IMP)nb_touch_sendEvent, &gOrig_sendEvent);
         NBAGCLog(@"%s v13 UIApplication sendEvent: swizzled orig=%p", kNBAGCTag, gOrig_sendEvent);
     } else {
-        NBAGCLog(@"%s v12 UIApplication class not found", kNBAGCTag);
+        NBAGCLog(@"%s v13 UIApplication class not found", kNBAGCTag);
     }
 }
 
@@ -1247,7 +1247,7 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v12: all-thread scanner + clamped stack read + touch burst -> nbagc_stack.log)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v13: 600ms burst + numbered touch + x0-x3 snapshot)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
