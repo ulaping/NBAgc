@@ -935,6 +935,217 @@ static void nb_dump_window(const char *tag, int idx, uintptr_t site, int before,
     if (ap > 0) NBAGCLog(@"v14 %s#%d anno %s", tag, idx, anno);
 }
 
+// ---------- v15：弹窗对象回溯（堆内字符串 → 反向指针 → 含它的 ObjC 对象/类名 → 二级引用） ----------
+
+#define NB_V15_MAXCLS  131072
+#define NB_V15_MAXREF  96
+#define NB_V15_MAXOBJ  24
+
+static uintptr_t *gNBV15Cls = NULL;
+static int gNBV15ClsN = 0;
+
+static int nb_v15_cmpptr(const void *a, const void *b) {
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return (x < y) ? -1 : (x > y ? 1 : 0);
+}
+
+static void nb_v15_build_cls(void) {
+    if (gNBV15Cls) return;
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) { NBAGCLog(@"v15 clsset empty n=%d", n); return; }
+    if (n > NB_V15_MAXCLS) n = NB_V15_MAXCLS;
+    Class *buf = (Class *)malloc(sizeof(Class) * (size_t)n);
+    if (!buf) return;
+    int m = objc_getClassList(buf, n);
+    if (m <= 0) { free(buf); return; }
+    gNBV15Cls = (uintptr_t *)malloc(sizeof(uintptr_t) * (size_t)m);
+    if (!gNBV15Cls) { free(buf); return; }
+    for (int i = 0; i < m; i++) gNBV15Cls[i] = (uintptr_t)buf[i];
+    qsort(gNBV15Cls, (size_t)m, sizeof(uintptr_t), nb_v15_cmpptr);
+    gNBV15ClsN = m;
+    free(buf);
+    NBAGCLog(@"v15 clsset built n=%d", m);
+}
+
+static int nb_v15_is_cls(uintptr_t v) {
+    if (!gNBV15Cls || v < 0x100000000ULL) return 0;
+    return bsearch(&v, gNBV15Cls, (size_t)gNBV15ClsN, sizeof(uintptr_t), nb_v15_cmpptr) != NULL;
+}
+
+static void nb_v15_hex(const char *what, int idx, int a, uintptr_t addr, int len) {
+    uint8_t tmp[32];
+    int done = 0;
+    while (done < len) {
+        int n = len - done;
+        if (n > (int)sizeof(tmp)) n = (int)sizeof(tmp);
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + (uintptr_t)done),
+                              (vm_size_t)n, (vm_address_t)tmp, &got) != KERN_SUCCESS || got == 0) break;
+        char hex[80];
+        int p = 0;
+        for (vm_size_t i = 0; i < got && p < 70; i++) {
+            p += snprintf(hex + p, sizeof(hex) - (size_t)p, "%02x", tmp[i]);
+        }
+        hex[p] = 0;
+        NBAGCLog(@"v15 %s#%d @%#lx hex=%s", what, idx, (unsigned long)(addr + (uintptr_t)done), hex);
+        done += (int)got;
+    }
+}
+
+typedef struct { uintptr_t lo, hi; } nb_v15_rng_t;
+typedef struct { uintptr_t site, val; } nb_v15_ref_t;
+
+static int nb_v15_refscan(const nb_v15_rng_t *rg, int nrg, nb_v15_ref_t *out, int cap) {
+    int nref = 0;
+    enum { CH = 256 * 1024 };
+    uint8_t *rd = (uint8_t *)malloc(CH);
+    if (!rd) return 0;
+    vm_address_t addr = 0;
+    for (;;) {
+        vm_size_t vsize = 0;
+        struct vm_region_basic_info_64 info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &vsize,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || vsize == 0) break;
+        if ((info.protection & VM_PROT_WRITE) && (info.protection & VM_PROT_READ)) {
+            uintptr_t a = (uintptr_t)addr;
+            uintptr_t end = a + (uintptr_t)vsize;
+            while (a < end && nref < cap) {
+                size_t want = (size_t)(end - a);
+                if (want > CH) want = CH;
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, want,
+                                      (vm_address_t)rd, &got) != KERN_SUCCESS || got == 0) break;
+                uintptr_t q = (a + 7) & ~(uintptr_t)7;
+                for (; q + 8 <= a + got && nref < cap; q += 8) {
+                    uint64_t v = 0;
+                    memcpy(&v, rd + (q - a), 8);
+                    if (v < 0x100000000ULL) continue;
+                    for (int r = 0; r < nrg; r++) {
+                        if ((uintptr_t)v >= rg[r].lo && (uintptr_t)v < rg[r].hi) {
+                            int dup = 0;
+                            for (int k = 0; k < nref; k++) if (out[k].site == q) { dup = 1; break; }
+                            if (!dup) { out[nref].site = q; out[nref].val = (uintptr_t)v; nref++; }
+                            break;
+                        }
+                    }
+                }
+                a += got;
+            }
+        }
+        addr += vsize;
+    }
+    free(rd);
+    return nref;
+}
+
+// 在 ref site 之前找最近的合法 isa（证明它落在一个 ObjC 对象里），记录类名并把对象基址加入 objs
+static void nb_v15_isa_probe(const char *lvl, int idx, int rid, uintptr_t site, uintptr_t val,
+                             uintptr_t *objs, int *nobjs, int maxobjs) {
+    for (int back = 8; back <= 0x100; back += 8) {
+        if (site < (uintptr_t)back) break;
+        uintptr_t a = site - (uintptr_t)back;
+        uint64_t w = 0;
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8,
+                              (vm_address_t)&w, &got) != KERN_SUCCESS || got != 8) continue;
+        if (!nb_v15_is_cls((uintptr_t)w)) continue;
+        const char *cn = class_getName((Class)(uintptr_t)w);
+        NBAGCLog(@"v15 ISA %s#%d.%d site=%#lx val=%#lx obj=%#lx isa=%#lx ofs=%d cls=%s",
+                 lvl, idx, rid, (unsigned long)site, (unsigned long)val,
+                 (unsigned long)a, (unsigned long)w, back, cn ? cn : "?");
+        if (objs && nobjs && *nobjs < maxobjs) {
+            int dup = 0;
+            for (int k = 0; k < *nobjs; k++) if (objs[k] == a) { dup = 1; break; }
+            if (!dup) objs[(*nobjs)++] = a;
+        }
+        break;
+    }
+}
+
+static void nb_v15_objdump(const char *tag, int idx, uintptr_t obj, uintptr_t slide) {
+    // 0x100 字节十六进制 + 主二进制指针标注
+    NBAGCLog(@"v15 %s#%d obj=%#lx", tag, idx, (unsigned long)obj);
+    nb_v15_hex(tag, idx, 0, obj, 0x100);
+    uint64_t w[32];
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)obj, sizeof(w), (vm_address_t)w, &got) != KERN_SUCCESS || got == 0) return;
+    int cnt = (int)(got / 8);
+    char anno[420];
+    int ap = 0;
+    for (int i = 0; i < cnt && ap < 340; i++) {
+        uint64_t v = w[i];
+        if (v >= 0x100000000ULL + slide && v < 0x10f47c000ULL + slide) {
+            ap += snprintf(anno + ap, sizeof(anno) - (size_t)ap, "[%d]=%#llx ", i, (unsigned long long)(v - slide));
+        }
+    }
+    if (ap > 0) NBAGCLog(@"v15 %s#%d obj=%#lx anno %s", tag, idx, (unsigned long)obj, anno);
+}
+
+static void nb_v15_chain(int idx, nb_strhit_t *hits, int nhits) {
+    nb_v15_build_cls();
+    int heap_hits[NB_SCAN_MAXHITS];
+    int nh = 0;
+    for (int h = 0; h < nhits; h++) {
+        // 大块（0A 本地化表 8MB 级）不算；堆/临时区才算「弹窗现场」
+        if (hits[h].rsize <= 0x200000) heap_hits[nh++] = h;
+    }
+    NBAGCLog(@"v15 chain start hits=%d heap_hits=%d", nhits, nh);
+    if (nh == 0) return;
+    uint64_t slide = (uint64_t)gNBAGCImageBase;
+
+    uintptr_t objs[NB_V15_MAXOBJ];
+    int nobjs = 0;
+
+    // 一次全内存扫描覆盖所有堆内命中的范围（各 ±(0x40..0x90)）
+    nb_v15_rng_t rg[NB_SCAN_MAXHITS];
+    int nrg = 0;
+    for (int k = 0; k < nh; k++) {
+        int h = heap_hits[k];
+        uintptr_t sa = hits[h].addr;
+        uintptr_t d0 = (sa > 0x80) ? ((sa - 0x80) & ~(uintptr_t)0xF) : sa;
+        NBAGCLog(@"v15 DLGHIT#%d hit#%d addr=%#lx region=%#lx+%#lx",
+                 idx, h, (unsigned long)sa, (unsigned long)hits[h].rbase, (unsigned long)hits[h].rsize);
+        nb_v15_hex("DWIN", idx, h, d0, 0x180);
+        rg[nrg].lo = sa - 0x40;
+        rg[nrg].hi = sa + 0x90;
+        nrg++;
+    }
+    nb_v15_ref_t refs[NB_V15_MAXREF];
+    int nr = nb_v15_refscan(rg, nrg, refs, NB_V15_MAXREF);
+    NBAGCLog(@"v15 HOP1 refs=%d", nr);
+    for (int i = 0; i < nr; i++) {
+        NBAGCLog(@"v15 REF1#%d.%d site=%#lx -> %#lx", idx, i,
+                 (unsigned long)refs[i].site, (unsigned long)refs[i].val);
+        nb_v15_isa_probe("REF1", idx, i, refs[i].site, refs[i].val, objs, &nobjs, NB_V15_MAXOBJ);
+    }
+
+    NBAGCLog(@"v15 hop1 objs=%d", nobjs);
+    for (int o = 0; o < nobjs; o++) nb_v15_objdump("OBJ1", idx, objs[o], slide);
+
+    // 二级：找指向这些对象（±8 对齐槽覆盖 0x120 字节）的引用
+    if (nobjs > 0) {
+        nb_v15_rng_t rg[NB_V15_MAXOBJ];
+        for (int o = 0; o < nobjs; o++) { rg[o].lo = objs[o]; rg[o].hi = objs[o] + 0x120; }
+        nb_v15_ref_t refs[NB_V15_MAXREF];
+        int nr = nb_v15_refscan(rg, nobjs, refs, NB_V15_MAXREF);
+        NBAGCLog(@"v15 HOP2 refs=%d", nr);
+        uintptr_t objs2[NB_V15_MAXOBJ];
+        int nobjs2 = 0;
+        for (int i = 0; i < nr; i++) {
+            NBAGCLog(@"v15 REF2#%d.%d site=%#lx -> %#lx", idx, i,
+                     (unsigned long)refs[i].site, (unsigned long)refs[i].val);
+            nb_v15_isa_probe("REF2", idx, i, refs[i].site, refs[i].val, objs2, &nobjs2, NB_V15_MAXOBJ);
+        }
+        for (int o = 0; o < nobjs2; o++) nb_v15_objdump("OBJ2", idx, objs2[o], slide);
+        NBAGCLog(@"v15 hop2 objs=%d", nobjs2);
+    }
+}
+
 static void NBAGCMemScanRun(int idx) {
     time_t t0 = time(NULL);
     NBAGCLog(@"v14 MEMSCAN#%d start", idx);
@@ -998,53 +1209,9 @@ static void NBAGCMemScanRun(int idx) {
         nb_log_ctx(idx, hits[h].addr, 48, 144);
     }
 
-    // Pass 2：扫 8 字节对齐字，找指向命中串（含 ±24 偏移）的指针；每个指针点 dump ±(8/8) 个字
+    // v15：Pass2 改成「堆内命中 → 反向引用 → 对象/类名 → 二级引用」的回溯链
+    nb_v15_chain(idx, hits, nhits);
     int nptr = 0;
-    if (nhits > 0) {
-        addr = 0;
-        for (;;) {
-            vm_size_t vsize = 0;
-            struct vm_region_basic_info_64 info;
-            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-            mach_port_t obj = MACH_PORT_NULL;
-            kern_return_t kr = vm_region_64(mach_task_self(), &addr, &vsize,
-                                            VM_REGION_BASIC_INFO_64,
-                                            (vm_region_info_t)&info, &cnt, &obj);
-            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-            if (kr != KERN_SUCCESS || vsize == 0) break;
-            if ((info.protection & VM_PROT_WRITE) && (info.protection & VM_PROT_READ)) {
-                uintptr_t a = (uintptr_t)addr;
-                uintptr_t end = a + (uintptr_t)vsize;
-                while (a < end && nptr < NB_SCAN_MAXPTR) {
-                    size_t want = (size_t)(end - a);
-                    if (want > CH) want = CH;
-                    vm_size_t got = 0;
-                    kern_return_t r2 = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
-                                                         want, (vm_address_t)rd, &got);
-                    if (r2 != KERN_SUCCESS || got == 0) break;
-                    uintptr_t q = (a + 7) & ~(uintptr_t)7;
-                    for (; q + 8 <= a + got && nptr < NB_SCAN_MAXPTR; q += 8) {
-                        uint64_t v = 0;
-                        memcpy(&v, rd + (q - a), 8);
-                        if (v < 0x100000000ULL) continue;
-                        for (int h = 0; h < nhits; h++) {
-                            uint64_t ha = (uint64_t)hits[h].addr;
-                            if (v + 24 >= ha && v <= ha + 24) {
-                                NBAGCLog(@"v14 PTRHIT#%d.%d str#%d addr=%#lx site=%#lx delta=%lld",
-                                         idx, nptr, h, (unsigned long)ha,
-                                         (unsigned long)q, (long long)(v - ha));
-                                nb_dump_window("PTRWIN", idx, (uintptr_t)q, 8, 8);
-                                nptr++;
-                                break;
-                            }
-                        }
-                    }
-                    a += got;
-                }
-            }
-            addr += vsize;
-        }
-    }
     NBAGCLog(@"v14 MEMSCAN#%d done hits=%d ptrhits=%d elapsed=%lds",
              idx, nhits, nptr, (long)(time(NULL) - t0));
     free(rd); free(buf); free(hits);
@@ -1509,7 +1676,7 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v14: v13 sampler + dialog-text memory scan)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v15: v14 scan + dialog object ref backtrack)", [[NSBundle mainBundle] bundleIdentifier]);
     }
 }
 
