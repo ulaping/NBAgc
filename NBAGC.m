@@ -55,6 +55,7 @@ static const char *kNBAGCTag = "[NBAGC]";
 static void NBAGCLog(NSString *fmt, ...);
 static void NBAGCInstallV10Sampler(void);
 static void nb_v16_log_gcword(const char *where);
+static void nb_v17_force_sigbit(const char *where);
 
 static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     Class c = objc_getClass(name);
@@ -592,6 +593,7 @@ static void nb_touch_sendEvent(id self, SEL _cmd, UIEvent *event) {
         if (gNBAGCScansDone < 4) gNBAGCScanAt = (long)time(NULL) + 3;  // v14: 3s 后内存文本扫描
         NBAGCLog(@"TOUCH sendEvent touches=%lu -> burst#%d 600ms", (unsigned long)touches.count, seq);
         nb_v16_log_gcword("touch");
+        nb_v17_force_sigbit("touch");
     }
     if (gOrig_sendEvent) ((void (*)(id, SEL, UIEvent *))gOrig_sendEvent)(self, _cmd, event);
 }
@@ -1171,6 +1173,18 @@ static void nb_v16_log_gcword(const char *where) {
              where, (unsigned long)addr, v, v & 1, (v >> 1) & 1);
 }
 
+// v17：实测( v16 )该字全程 byte=0x1(bit0=1,bit1=0)，而 0x10293bd84 的 orr #3 补丁从未执行到。
+// 这里直接写 __DATA,__bss 数据页（段 prot=3，可写；不是 __TEXT 代码页，不触发 CODESIGNING）
+// 把 bit1(GENERATE_SIGNATURE_SUCCESS) 置 1，并打 before/after 读回做证伪。
+static void nb_v17_force_sigbit(const char *where) {
+    volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)(0x10eb9b000ULL + gNBAGCImageBase + 0x6c);
+    uint8_t before = *p;
+    *p = (uint8_t)(before | 0x2);
+    uint8_t after = *p;
+    NBAGCLog(@"v17 FORCEBIT [%s] p=%p before=%#x after=%#x bit0=%d bit1=%d",
+             where, (void *)(uintptr_t)p, before, after, after & 1, (after >> 1) & 1);
+}
+
 // 观测2：扫所有可写区域找 SESSION_STATUS magic 0x504521a8（小端 a8 21 45 50）
 // 命中 addr = 对象基址 + 0x88c；base = hit - 0x88c。dump +0x864/+0x878/+0x880/+0x88c/+0x870/+0x860
 #define NB_V16_MAXCAND 24
@@ -1241,6 +1255,7 @@ static void NBAGCMemScanRun(int idx) {
     time_t t0 = time(NULL);
     NBAGCLog(@"v14 MEMSCAN#%d start", idx);
     nb_v16_log_gcword("scan-start");
+    nb_v17_force_sigbit("scan-start");
     nb_strhit_t *hits = (nb_strhit_t *)calloc(NB_SCAN_MAXHITS, sizeof(nb_strhit_t));
     if (!hits) { NBAGCLog(@"v14 MEMSCAN#%d alloc fail", idx); return; }
     int nhits = 0;
@@ -1322,10 +1337,13 @@ static void NBAGCMemScanRun(int idx) {
 
     // v16：先做 magic 扫描（SESSION_STATUS，关键观测优先落盘），再做 v15 的回溯链
     // （v15 最后会话停在 DWIN#2 之后、HOP1 之前，chain 的 refscan 很重，放到最后避免拖死关键读数）
+    // v17：magic 扫描已证伪（0x504521a8 命中 1 万+），关掉以减负；改为强制 bit1 + 继续 v15 链
     nb_v16_log_gcword("scan-mid");
-    nb_v16_magic_scan(idx);
+    nb_v17_force_sigbit("scan-mid");
+    if (0) nb_v16_magic_scan(idx);
     nb_v15_chain(idx, hits, nhits);
     nb_v16_log_gcword("scan-end");
+    nb_v17_force_sigbit("scan-end");
     int nptr = 0;
     NBAGCLog(@"v14 MEMSCAN#%d done hits=%d ptrhits=%d elapsed=%lds",
              idx, nhits, nptr, (long)(time(NULL) - t0));
@@ -1798,8 +1816,9 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v16: magic scan SESSION_STATUS + GCWORD + RSPHEX)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v17: force GC bit1 + v16 obs)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
+        nb_v17_force_sigbit("install");
     }
 }
 
