@@ -256,6 +256,36 @@ static IMP gOrig_gcDoneAuth;
 static IMP gOrig_vcDoneAuth;
 static IMP gOrig_vcVerifyPlayer;
 
+// v27 REAL-GC: recover UltimateFix's saved original +[GKLocalPlayer localPlayer] IMP.
+// UltimateFix (NBA2K27.dylib) stored the real IMP at its __bss _orig_localPlayer:
+// arm64 slice offset 0x86d8, arm64e slice offset 0xc228 (from image header).
+static IMP gV27RealLocalPlayerIMP;
+static int gV27RealPlayerCalls;
+static int gV27LocalCalls;
+static IMP gOrig_v27_fetchItems;
+
+static void NBAGCV27ResolveRealLocalPlayer(void) {
+    if (gV27RealLocalPlayerIMP) return;
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm || !strstr(nm, "NBA2K27.dylib")) continue;
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh) continue;
+        uint32_t sub = *(const uint32_t *)((const uint8_t *)mh + 8) & 0x00ffffffu;
+        size_t off = (sub == 2) ? 0xc228 : 0x86d8;
+        IMP imp = *(IMP const *)((const uint8_t *)mh + off);
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        int ok = dladdr((void *)imp, &di);
+        const char *img = (ok && di.dli_fname) ? di.dli_fname : "?";
+        NBAGCLog(@"v27 RESOLVE image=%s sub=%u off=%#zx imp=%p dl=%d img=%s",
+                 nm, sub, off, (void *)imp, ok, img);
+        if (ok && strstr(img, "GameKit")) gV27RealLocalPlayerIMP = imp;
+    }
+    NBAGCLog(@"v27 RESOLVE done realIMP=%p", (void *)gV27RealLocalPlayerIMP);
+}
+
 static int gNBAGCLocalResolveCalls = 0;
 static void NBAGCLogLocalResolve(const char *which) {
     int n = __sync_add_and_fetch(&gNBAGCLocalResolveCalls, 1);
@@ -277,41 +307,72 @@ static void NBAGCLogLocalResolve(const char *which) {
 }
 
 static GKLocalPlayer *nb_hook_localPlayer(id self, SEL _cmd) {
+    if (!gV27RealLocalPlayerIMP) NBAGCV27ResolveRealLocalPlayer();
+    if (gV27RealLocalPlayerIMP) {
+        int n = __sync_add_and_fetch(&gV27RealPlayerCalls, 1);
+        GKLocalPlayer *p = ((GKLocalPlayer *(*)(id, SEL))gV27RealLocalPlayerIMP)(self, _cmd);
+        if (n <= 12 || (n % 200) == 0) {
+            NBAGCLog(@"v27 REAL localPlayer #%d -> %@ isAuth=%d gid=%@ tid=%@ alias=%@",
+                     n, p ? NSStringFromClass([p class]) : @"(nil)",
+                     p ? (int)[p isAuthenticated] : 0,
+                     p ? (id)[p gamePlayerID] : (id)@"-",
+                     p ? (id)[p teamPlayerID] : (id)@"-",
+                     p ? (id)[p alias] : (id)@"-");
+        }
+        return p;
+    }
     NBAGCLogLocalResolve("localPlayer");
     return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
 }
 
 static GKLocalPlayer *nb_hook_local(id self, SEL _cmd) {
+    if (!gV27RealLocalPlayerIMP) NBAGCV27ResolveRealLocalPlayer();
+    GKLocalPlayer *p = nil;
+    if (gV27RealLocalPlayerIMP) {
+        p = ((GKLocalPlayer *(*)(id, SEL))gV27RealLocalPlayerIMP)(self, _cmd);
+    } else if (gOrig_local) {
+        p = gOrig_local(self, _cmd);
+    }
+    int n = __sync_add_and_fetch(&gV27LocalCalls, 1);
+    if (n <= 12 || (n % 200) == 0) {
+        NBAGCLog(@"v27 REAL local #%d realIMP=%p -> %@ isAuth=%d gid=%@",
+                 n, (void *)gV27RealLocalPlayerIMP, p ? NSStringFromClass([p class]) : @"(nil)",
+                 p ? (int)[p isAuthenticated] : 0,
+                 p ? (id)[p gamePlayerID] : (id)@"-");
+    }
+    if (p) return p;
     NBAGCLogLocalResolve("local");
     return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
 }
 
-// -[GAMECENTER_MANAGER doneGameCenterAuthentication:] —— 无论 error 是什么，一律按 nil 走成功分支
+// v27 REAL-GC: pass-through + log (不再强制 error=nil，保留真实认证错误给日志)
 static void nb_hook_gcDoneAuth(id self, SEL _cmd, id error) {
-    NBAGCLog(@"%s -[GAMECENTER_MANAGER doneGameCenterAuthentication:%@] -> forced nil", kNBAGCTag, error);
+    NBAGCLog(@"v27 -[GAMECENTER_MANAGER doneGameCenterAuthentication:%@] PASS-THRU", error);
     if (gOrig_gcDoneAuth) {
-        ((void (*)(id, SEL, id))gOrig_gcDoneAuth)(self, _cmd, nil);
+        ((void (*)(id, SEL, id))gOrig_gcDoneAuth)(self, _cmd, error);
     }
 }
 
-// -[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:] —— 同上
 static void nb_hook_vcDoneAuth(id self, SEL _cmd, id error) {
-    NBAGCLog(@"%s -[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:%@] -> forced nil", kNBAGCTag, error);
+    NBAGCLog(@"v27 -[VCONLINE_GAMECENTER_MANAGER doneGameCenterAuthentication:%@] PASS-THRU", error);
     if (gOrig_vcDoneAuth) {
-        ((void (*)(id, SEL, id))gOrig_vcDoneAuth)(self, _cmd, nil);
+        ((void (*)(id, SEL, id))gOrig_vcDoneAuth)(self, _cmd, error);
     }
 }
 
-// -[VCONLINE_GAMECENTER_MANAGER verifyPlayer:publicKeyUrl:signature:salt:timestamp:]
-// 原实现：dataWithContentsOfURL(publicKeyUrl) -> SecTrust -> SecKeyRawVerify，void 返回，结果丢弃。
-// 直接 no-op，省掉证书下载和验签。
+// v27: run the real verifyPlayer, log only
 static void nb_hook_vcVerifyPlayer(id self, SEL _cmd, id player, id publicKeyUrl, id signature, id salt, uint64_t timestamp) {
-    NBAGCLog(@"%s -[VCONLINE_GAMECENTER_MANAGER verifyPlayer:...] skipped (player=%@ url=%@ saltLen=%lu sigLen=%lu ts=%llu)",
-          kNBAGCTag, player, publicKeyUrl,
-          (unsigned long)[(NSData *)salt length],
-          (unsigned long)[(NSData *)signature length],
-          (unsigned long long)timestamp);
+    NBAGCLog(@"v27(true) verifyPlayer player=%@ url=%@ saltLen=%lu sigLen=%lu ts=%llu",
+             player, publicKeyUrl,
+             (unsigned long)[(NSData *)salt length],
+             (unsigned long)[(NSData *)signature length],
+             (unsigned long long)timestamp);
+    if (gOrig_vcVerifyPlayer) {
+        ((void (*)(id, SEL, id, id, id, id, uint64_t))gOrig_vcVerifyPlayer)(
+            self, _cmd, player, publicKeyUrl, signature, salt, timestamp);
+    }
 }
+
 
 #pragma mark - App Attest 假证明（DCAppAttestService）
 
@@ -606,20 +667,46 @@ static IMP gOrig_real_setAuthHandler;
 static IMP gOrig_real_fetchItems;
 
 static int gNBAGCRealIsAuthCalls = 0;
+static int gV27IsAuthTrue = 0;
+static int gV27IsAuthFalse = 0;
+// v27 REAL-GC: 不再强置 YES —— 调真实现并记录 true/false 计数（证伪: 真 GC 已登录时 isAuthenticated 应为 1）
 static BOOL nb_real_isAuthenticated(id self, SEL _cmd) {
     int n = __sync_add_and_fetch(&gNBAGCRealIsAuthCalls, 1);
-    if (n <= 30 || (n % 200) == 0) {
-        NBAGCLog(@"real GKLocalPlayer -isAuthenticated -> YES (call #%d)", n);
+    BOOL r = NO;
+    if (gOrig_real_isAuthenticated) {
+        r = ((BOOL (*)(id, SEL))gOrig_real_isAuthenticated)(self, _cmd);
     }
-    return YES;
+    if (r) __sync_add_and_fetch(&gV27IsAuthTrue, 1);
+    else   __sync_add_and_fetch(&gV27IsAuthFalse, 1);
+    if (n <= 30 || (n % 200) == 0) {
+        NBAGCLog(@"v27 REAL -isAuthenticated -> %d (call #%d true=%d false=%d)",
+                 r ? 1 : 0, n, gV27IsAuthTrue, gV27IsAuthFalse);
+    }
+    return r;
 }
 
+// v27 REAL-GC: 把 authenticateHandler 透传给 GameKit 真实现，让真 GC 认证跑起来；
+// 包装 handler 记录回调时的 vc/error/isAuthenticated（证伪: 真登录时应为 vc=nil err=nil）
 static void nb_real_setAuthenticateHandler(id self, SEL _cmd, id handler) {
-    NBAGCLog(@"real GKLocalPlayer -setAuthenticateHandler: intercepted -> handler(nil,nil)");
-    if (!handler) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        ((void (^)(id, id))handler)(nil, nil);
-    });
+    NBAGCLog(@"v27 REAL -setAuthenticateHandler:%p (pass-through to GameKit)", (void *)handler);
+    if (!gOrig_real_setAuthHandler) {
+        NBAGCLog(@"v27 REAL setAuthenticateHandler: NO ORIG IMP");
+        return;
+    }
+    if (!handler) {
+        ((void (*)(id, SEL, id))gOrig_real_setAuthHandler)(self, _cmd, nil);
+        return;
+    }
+    void (^wrapped)(UIViewController *, NSError *) = ^(UIViewController *vc, NSError *err) {
+        BOOL au = NO;
+        if (gOrig_real_isAuthenticated) {
+            au = ((BOOL (*)(id, SEL))gOrig_real_isAuthenticated)(self, sel_registerName("isAuthenticated"));
+        }
+        NBAGCLog(@"v27 authenticateHandler CB vc=%@ err=%@ isAuth=%d",
+                 vc ? NSStringFromClass([vc class]) : @"(nil)", err, au ? 1 : 0);
+        ((void (^)(UIViewController *, NSError *))handler)(vc, err);
+    };
+    ((void (*)(id, SEL, id))gOrig_real_setAuthHandler)(self, _cmd, [wrapped copy]);
 }
 
 static void nb_real_fetchItems(id self, SEL _cmd, id completion) {
@@ -632,6 +719,29 @@ static void nb_real_fetchItems(id self, SEL _cmd, id completion) {
     dispatch_async(dispatch_get_main_queue(), ^{
         ((void (^)(id, id, id, uint64_t, id))completion)(url, sig, salt, ts, nil);
     });
+}
+
+// v27 REAL-GC: observe the real fetchItems completion without changing the result
+static void nb_v27_fetchItems(id self, SEL _cmd, id completion) {
+    NBAGCLog(@"v27 fetchItems ENTER self=%@ completion=%p", NSStringFromClass([self class]), (void *)completion);
+    if (!gOrig_v27_fetchItems) {
+        NBAGCLog(@"v27 fetchItems NO ORIG IMP");
+        return;
+    }
+    if (!completion) {
+        ((void (*)(id, SEL, id))gOrig_v27_fetchItems)(self, _cmd, completion);
+        return;
+    }
+    void (^wrapped)(id, id, id, uint64_t, id) = ^(id pubUrl, id sig, id salt, uint64_t ts, id err) {
+        NSData *sd = (NSData *)sig;
+        NSData *sa = (NSData *)salt;
+        NSData *head = sd.length > 16 ? [sd subdataWithRange:NSMakeRange(0, 16)] : sd;
+        NBAGCLog(@"v27 fetchItems CB url=%@ sigLen=%lu saltLen=%lu ts=%llu err=%@ sig16=%@",
+                 pubUrl, (unsigned long)sd.length, (unsigned long)sa.length,
+                 (unsigned long long)ts, err, head ? (id)head : (id)@"-");
+        ((void (^)(id, id, id, uint64_t, id))completion)(pubUrl, sig, salt, ts, err);
+    };
+    ((void (*)(id, SEL, id))gOrig_v27_fetchItems)(self, _cmd, [wrapped copy]);
 }
 
 #pragma mark - v4：网络追踪（Documents/nbagc_trace.log）
@@ -1649,17 +1759,6 @@ static int nb_v23_walk_stack(uint64_t *out, int max) {
     return n;
 }
 
-#pragma mark - v26: 48B 登录响应体破坏实验
-
-// 证伪目标：客户端到底读不读 /login 的 48B 响应体？
-// 每次 48B 响应按 5 个模式轮换：
-//   0 passthru 原样(对照)   1 zeros 全0x00   2 allFF 全0xFF
-//   3 emptyData 空 NSData   4 swallow 吞掉(不调 completionHandler)
-// 若 5 种模式的客户端行为（重试节奏/弹窗/新请求/崩溃）完全一致
-//   -> 客户端不消费该响应体（门不在这条响应上）。
-static int gNBAGCV26Seen = 0;
-static const char *kNB26Modes[5] = {"passthru", "zeros", "allFF", "emptyData", "swallow"};
-
 #pragma mark NSURLSession 追踪
 
 @interface NSURLSession (NBAGCTrace)
@@ -1754,30 +1853,7 @@ static const char *kNB26Modes[5] = {"passthru", "zeros", "allFF", "emptyData", "
             // 证伪：把真正被调用的 block 的 invoke 再打一次，和 login-req 时对比是否同一函数
             nb_v23_log_block_invoke("login-rsp", completionHandler);
         }
-        // v26: 48B 响应体破坏实验（证伪: 客户端是否消费该响应体）
-        if (data.length == 48 &&
-            [url.absoluteString rangeOfString:@"2kgames.com"].location != NSNotFound) {
-            const uint8_t *b26 = (const uint8_t *)data.bytes;
-            if (b26[0] == 0xe3 && b26[1] == 0x92 && b26[2] == 0x06 && b26[3] == 0x95) {
-                int seen26 = __sync_add_and_fetch(&gNBAGCV26Seen, 1);
-                int mode26 = (seen26 - 1) % 5;
-                NBAGCLog(@"v26 MUTATE #%d mode=%d/%s", seen26, mode26, kNB26Modes[mode26]);
-                if (mode26 == 1) {
-                    completionHandler([NSMutableData dataWithLength:48], response, error);
-                    return;
-                } else if (mode26 == 2) {
-                    NSMutableData *m26 = [NSMutableData dataWithLength:48];
-                    memset(m26.mutableBytes, 0xFF, 48);
-                    completionHandler(m26, response, error);
-                    return;
-                } else if (mode26 == 3) {
-                    completionHandler([NSData data], response, error);
-                    return;
-                } else if (mode26 == 4) {
-                    return; // 吞掉: 不调 completionHandler
-                }
-            }
-        }
+        // v27: 撤回 v26 的 48B 响应体破坏（单变量 = 真 GC 身份），响应原样透传
         completionHandler(data, response, error);
     };
     return [self nbagc_dataTaskWithRequest:request completionHandler:wrapped];
@@ -2367,7 +2443,7 @@ static void NBAGCInstall(void) {
             // v6: 真实实例兜底
             NBAGCSwizzleInstanceMethod(gkLocal, "isAuthenticated", (IMP)nb_real_isAuthenticated, &gOrig_real_isAuthenticated);
             NBAGCSwizzleInstanceMethod(gkLocal, "setAuthenticateHandler:", (IMP)nb_real_setAuthenticateHandler, &gOrig_real_setAuthHandler);
-            NBAGCSwizzleInstanceMethod(gkLocal, "fetchItemsForIdentityVerificationSignature:", (IMP)nb_real_fetchItems, &gOrig_real_fetchItems);
+            NBAGCSwizzleInstanceMethod(gkLocal, "fetchItemsForIdentityVerificationSignature:", (IMP)nb_v27_fetchItems, &gOrig_v27_fetchItems);
         } else {
             NBAGCLog(@"%s GKLocalPlayer not found (GameKit not loaded?)", kNBAGCTag);
         }
@@ -2418,7 +2494,7 @@ static void NBAGCInstall(void) {
 
         NBAGCInstallV20WriteHooks();
         NBAGCInstallV24ReadHooks();
-        NBAGCLog(@"installed. bundle=%@ (v26: 48B response-body mutation)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v27: real GC identity — no fake localPlayer, real fetchItems/setAuthenticateHandler/verifyPlayer)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
