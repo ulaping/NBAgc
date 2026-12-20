@@ -2494,7 +2494,7 @@ static void NBAGCInstall(void) {
 
         NBAGCInstallV20WriteHooks();
         NBAGCInstallV24ReadHooks();
-        NBAGCLog(@"installed. bundle=%@ (v27: real GC identity — no fake localPlayer, real fetchItems/setAuthenticateHandler/verifyPlayer)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v27: real GC identity / no fake localPlayer / real fetchItems+setAuthenticateHandler+verifyPlayer)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
