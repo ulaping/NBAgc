@@ -688,7 +688,7 @@ static BOOL nb_real_isAuthenticated(id self, SEL _cmd) {
 // v27 REAL-GC: 把 authenticateHandler 透传给 GameKit 真实现，让真 GC 认证跑起来；
 // 包装 handler 记录回调时的 vc/error/isAuthenticated（证伪: 真登录时应为 vc=nil err=nil）
 static void nb_real_setAuthenticateHandler(id self, SEL _cmd, id handler) {
-    NBAGCLog(@"v27 REAL -setAuthenticateHandler:%p (pass-through to GameKit)", (void *)handler);
+    NBAGCLog(@"v27 REAL -setAuthenticateHandler:%p (pass-through to GameKit)", (__bridge void *)handler);
     if (!gOrig_real_setAuthHandler) {
         NBAGCLog(@"v27 REAL setAuthenticateHandler: NO ORIG IMP");
         return;
@@ -723,7 +723,7 @@ static void nb_real_fetchItems(id self, SEL _cmd, id completion) {
 
 // v27 REAL-GC: observe the real fetchItems completion without changing the result
 static void nb_v27_fetchItems(id self, SEL _cmd, id completion) {
-    NBAGCLog(@"v27 fetchItems ENTER self=%@ completion=%p", NSStringFromClass([self class]), (void *)completion);
+    NBAGCLog(@"v27 fetchItems ENTER self=%@ completion=%p", NSStringFromClass([self class]), (__bridge void *)completion);
     if (!gOrig_v27_fetchItems) {
         NBAGCLog(@"v27 fetchItems NO ORIG IMP");
         return;
