@@ -351,47 +351,75 @@ static BOOL nb_hook_dc_isSupported(id self, SEL _cmd) {
     return YES;
 }
 
-#pragma mark - v21：真 App Attest 能力探针（不 swizzle，直接调真服务）
+#pragma mark - v22：只记录不篡改的 DCAppAttestService 观测
 
-// 目的：回答「重签名/企业证书安装的这份 App 在这台真机上，Apple 到底给不给真实 attestation」。
-// 证伪：若 generateKey/attestKey 任一返回 error（DCError 码），说明设备侧证明链不可能满足服务端；
-//       若 attestKey 返回非空 attestation，则 v22 可撤掉 IsAppAttestPassed 强置并走真实流程。
-@interface DCAppAttestService : NSObject
-+ (instancetype)sharedService;
-- (BOOL)isSupported;
-- (void)generateKeyWithCompletionHandler:(void (^)(NSString *keyId, NSError *error))completionHandler;
-- (void)attestKey:(NSString *)keyId clientDataHash:(NSData *)clientDataHash
- completionHandler:(void (^)(NSData *attestationObject, NSError *error))completionHandler;
-- (void)generateAssertion:(NSString *)keyId clientDataHash:(NSData *)clientDataHash
-        completionHandler:(void (^)(NSData *assertionObject, NSError *error))completionHandler;
-@end
+// v21 探针已证实：这台真机 + 这份重签名包，真 App Attest 服务可用
+// （generateKey -> keyId；attestKey -> 5865B；generateAssertion -> 142B，均无 error）。
+// v22 撤掉 IsAppAttestPassed 强置后，游戏自己的 app-attest 脚本（gamecenter.vcc）应开始调用这里。
+// 包装只打日志 + 把参数/结果原样转给真实实现，不做任何假数据。
+static IMP gOrig_DC_isSupported = NULL;
+static IMP gOrig_DC_generateKey = NULL;
+static IMP gOrig_DC_attestKey = NULL;
+static IMP gOrig_DC_generateAssertion = NULL;
 
-static void nb_v21_attest_probe(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        Class dc = NSClassFromString(@"DCAppAttestService");
-        if (!dc) { NBAGCLog(@"v21 ATTEST-NS class=nil"); return; }
-        id svc = [dc sharedService];
-        BOOL sup = [svc isSupported];
-        NBAGCLog(@"v21 ATTEST-NS supported=%d svc=%p", (int)sup, svc);
-        if (!svc) return;
-        [svc generateKeyWithCompletionHandler:^(NSString *keyId, NSError *err) {
-            NBAGCLog(@"v21 ATTEST-GENKEY keyId=%@ err=%@", keyId, err);
-            if (!keyId) return;
-            uint8_t h[32];
-            for (int i = 0; i < 32; i++) h[i] = (uint8_t)(0xA0 + i);
-            NSData *hash = [NSData dataWithBytes:h length:32];
-            [svc attestKey:keyId clientDataHash:hash completionHandler:^(NSData *att, NSError *e2) {
-                uint32_t head = 0;
-                if (att.length >= 4) memcpy(&head, att.bytes, 4);
-                NBAGCLog(@"v21 ATTEST-ATTEST len=%lu head=%#x err=%@",
-                         (unsigned long)att.length, head, e2);
-                [svc generateAssertion:keyId clientDataHash:hash completionHandler:^(NSData *as, NSError *e3) {
-                    uint32_t ah = 0;
-                    if (as.length >= 4) memcpy(&ah, as.bytes, 4);
-                    NBAGCLog(@"v21 ATTEST-ASSERT len=%lu head=%#x err=%@", (unsigned long)as.length, ah, e3);
-                }];
-            }];
-        }];
+static BOOL nb_v22_dc_isSupported(id self, SEL _cmd) {
+    BOOL r = gOrig_DC_isSupported ? ((BOOL (*)(id, SEL))gOrig_DC_isSupported)(self, _cmd) : NO;
+    NBAGCLog(@"v22 DC isSupported -> %d", (int)r);
+    return r;
+}
+
+static void nb_v22_dc_generateKey(id self, SEL _cmd, void (^completion)(NSString *, NSError *)) {
+    NBAGCLog(@"v22 DC generateKey called self=%@", NSStringFromClass(object_getClass(self)));
+    if (!gOrig_DC_generateKey) { if (completion) completion(nil, nil); return; }
+    ((void (*)(id, SEL, id))gOrig_DC_generateKey)(self, _cmd, ^(NSString *keyId, NSError *err) {
+        NBAGCLog(@"v22 DC generateKey -> keyId=%@ err=%@", keyId, err);
+        if (completion) completion(keyId, err);
+    });
+}
+
+static void nb_v22_dc_attestKey(id self, SEL _cmd, id keyId, id clientDataHash, void (^completion)(NSData *, NSError *)) {
+    NBAGCLog(@"v22 DC attestKey keyId=%@ hashLen=%lu",
+             keyId, (unsigned long)[(NSData *)clientDataHash length]);
+    if (!gOrig_DC_attestKey) { if (completion) completion(nil, nil); return; }
+    ((void (*)(id, SEL, id, id, id))gOrig_DC_attestKey)(self, _cmd, keyId, clientDataHash,
+                                                        ^(NSData *att, NSError *err) {
+        NBAGCLog(@"v22 DC attestKey -> len=%lu err=%@", (unsigned long)att.length, err);
+        if (completion) completion(att, err);
+    });
+}
+
+static void nb_v22_dc_generateAssertion(id self, SEL _cmd, id keyId, id clientDataHash, void (^completion)(NSData *, NSError *)) {
+    NBAGCLog(@"v22 DC generateAssertion keyId=%@ hashLen=%lu",
+             keyId, (unsigned long)[(NSData *)clientDataHash length]);
+    if (!gOrig_DC_generateAssertion) { if (completion) completion(nil, nil); return; }
+    ((void (*)(id, SEL, id, id, id))gOrig_DC_generateAssertion)(self, _cmd, keyId, clientDataHash,
+                                                                ^(NSData *as, NSError *err) {
+        NBAGCLog(@"v22 DC generateAssertion -> len=%lu err=%@", (unsigned long)as.length, err);
+        if (completion) completion(as, err);
+    });
+}
+
+static void NBAGCInstallV22AttestTrace(void) {
+    // 延迟 1 秒：DeviceCheck 框架可能还没被游戏 dlopen
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        Class dc = NBAGCFindClass("DCAppAttestService",
+                                  "/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck");
+        if (!dc) { NBAGCLog(@"v22 DCAppAttestService not found"); return; }
+        NBAGCSwizzleInstanceMethod(dc, "isSupported", (IMP)nb_v22_dc_isSupported, &gOrig_DC_isSupported);
+        NBAGCSwizzleInstanceMethod(dc, "generateKeyWithCompletionHandler:", (IMP)nb_v22_dc_generateKey, &gOrig_DC_generateKey);
+        NBAGCSwizzleInstanceMethod(dc, "attestKey:clientDataHash:completionHandler:", (IMP)nb_v22_dc_attestKey, &gOrig_DC_attestKey);
+        NBAGCSwizzleInstanceMethod(dc, "generateAssertion:clientDataHash:completionHandler:", (IMP)nb_v22_dc_generateAssertion, &gOrig_DC_generateAssertion);
+        id svc = nil;
+        @try { svc = [dc sharedService]; } @catch (id e) { svc = nil; }
+        if (svc) {
+            Class rc = object_getClass(svc);
+            if (rc && rc != dc) {
+                NBAGCSwizzleInstanceMethod(rc, "generateKeyWithCompletionHandler:", (IMP)nb_v22_dc_generateKey, &gOrig_DC_generateKey);
+                NBAGCSwizzleInstanceMethod(rc, "attestKey:clientDataHash:completionHandler:", (IMP)nb_v22_dc_attestKey, &gOrig_DC_attestKey);
+                NBAGCSwizzleInstanceMethod(rc, "generateAssertion:clientDataHash:completionHandler:", (IMP)nb_v22_dc_generateAssertion, &gOrig_DC_generateAssertion);
+            }
+        }
+        NBAGCLog(@"v22 DC attest trace armed dc=%s", class_getName(dc));
     });
 }
 
@@ -1298,8 +1326,7 @@ static void nb_v18_patch_check(void) {
         {0x10256e49cULL, 0x52800021u}, // IsSessionValidWithId      mov  w1,#0  -> mov w1,#1
         {0x10256e8b4ULL, 0x52800021u}, // HasVerifiedSessionWithId  cset -> mov w1,#1
         {0x10256e8bcULL, 0x52800021u}, // HasVerifiedSessionWithId  mov0 -> mov w1,#1
-        {0x10256e59cULL, 0x52800021u}, // IsAppAttestPassedWithId   cset -> mov w1,#1
-        {0x10256e5a4ULL, 0x52800021u}, // IsAppAttestPassedWithId   mov0 -> mov w1,#1
+        // v22: IsAppAttestPassedWithId 两站不再强置（让游戏自己走真 App Attest 流程）
         {0x10256e38cULL, 0x52800021u}, // IsGameCenterAllowedAge    cset -> mov w1,#1
         {0x10256e394ULL, 0x52800021u}, // IsGameCenterAllowedAge    mov0 -> mov w1,#1
         {0x10256e9bcULL, 0x52800001u}, // GetIsSessionDisabled      cset -> mov w1,#0 (0x52800001)
@@ -2165,9 +2192,9 @@ static void NBAGCInstall(void) {
         NBAGCSwizzleInstanceMethod(vcMgr, "doneGameCenterAuthentication:", (IMP)nb_hook_vcDoneAuth, &gOrig_vcDoneAuth);
         NBAGCSwizzleInstanceMethod(vcMgr, "verifyPlayer:publicKeyUrl:signature:salt:timestamp:", (IMP)nb_hook_vcVerifyPlayer, &gOrig_vcVerifyPlayer);
 
-        // App Attest（DeviceCheck）—— v21：不再 swizzle 假实现，改为直接探测真服务能力
-        // （IsAppAttestPassed 仍被静态置 1，游戏不会走这分支；探针本身会打 v21 ATTEST-* 行）
-        nb_v21_attest_probe();
+        // App Attest（DeviceCheck）—— v22：撤掉 IsAppAttestPassed 强置，让游戏真正走 app-attest 流程；
+        // 这里只装「打日志 + 转真实实现」的包装，观察 gamecenter.vcc 是否调用 generateKey/attestKey/generateAssertion
+        NBAGCInstallV22AttestTrace();
 
         // GKAchievement
         Class ach = objc_getClass("GKAchievement");
@@ -2194,7 +2221,7 @@ static void NBAGCInstall(void) {
         NBAGCInstallV10Sampler();
 
         NBAGCInstallV20WriteHooks();
-        NBAGCLog(@"installed. bundle=%@ (v21: bodyfull + real attest probe + textscan)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v22: release IsAppAttestPassed + real DC attest trace)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
