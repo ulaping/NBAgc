@@ -69,6 +69,14 @@ static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
 
 #pragma mark - 假 GKLocalPlayer
 
+// v18: 记录游戏对假对象发出的每一次消息（已实现方法 + 未实现转发），
+// 用于定位 16:46:40 localPlayer#8/#9 之后到弹窗之间游戏到底问了什么。
+static int gNBAGCV18FakeCalls = 0;
+static void nb_v18_fake_call(NSString *sel) {
+    int n = __sync_add_and_fetch(&gNBAGCV18FakeCalls, 1);
+    if (n <= 200) NBAGCLog(@"v18 FAKECALL #%d %@", n, sel);
+}
+
 @interface NBAGCFakeLocalPlayer : NSObject
 @property (nonatomic, copy) void (^storedAuthenticateHandler)(UIViewController *, NSError *);
 @property (nonatomic, assign) NSUInteger handlerCallCount;
@@ -103,8 +111,8 @@ static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
 
 #pragma mark 认证状态
 
-- (BOOL)isAuthenticated { return YES; }
-- (BOOL)authenticated { return YES; }
+- (BOOL)isAuthenticated { nb_v18_fake_call(@"isAuthenticated"); return YES; }
+- (BOOL)authenticated { nb_v18_fake_call(@"authenticated"); return YES; }
 - (BOOL)isUnderage { return NO; }
 - (BOOL)scopedIDsArePersistent { return YES; }
 - (BOOL)multiplayerGamingRestricted { return NO; }
@@ -114,17 +122,18 @@ static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
 
 #pragma mark 身份信息
 
-- (NSString *)alias { return @"Player"; }
-- (NSString *)displayName { return @"Player"; }
-- (NSString *)playerID { return @"T:00000000000000000000000000000001"; }
-- (NSString *)teamPlayerID { return @"T:00000000000000000000000000000001"; }
-- (NSString *)gamePlayerID { return @"G:00000000000000000000000000000001"; }
-- (NSString *)scopedPlayerID { return @"G:00000000000000000000000000000001"; }
+- (NSString *)alias { nb_v18_fake_call(@"alias"); return @"Player"; }
+- (NSString *)displayName { nb_v18_fake_call(@"displayName"); return @"Player"; }
+- (NSString *)playerID { nb_v18_fake_call(@"playerID"); return @"T:00000000000000000000000000000001"; }
+- (NSString *)teamPlayerID { nb_v18_fake_call(@"teamPlayerID"); return @"T:00000000000000000000000000000001"; }
+- (NSString *)gamePlayerID { nb_v18_fake_call(@"gamePlayerID"); return @"G:00000000000000000000000000000001"; }
+- (NSString *)scopedPlayerID { nb_v18_fake_call(@"scopedPlayerID"); return @"G:00000000000000000000000000000001"; }
 - (NSString *)teamIdentifier { return @"00000000000000000000000000000001"; }
 
 #pragma mark authenticateHandler（游戏通过它拿“已认证”回调）
 
 - (void (^)(UIViewController *, NSError *))authenticateHandler {
+    nb_v18_fake_call(@"authenticateHandler(get)");
     return self.storedAuthenticateHandler;
 }
 
@@ -202,6 +211,8 @@ static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
 
 - (void)forwardInvocation:(NSInvocation *)invocation {
     NSUInteger len = invocation.methodSignature.methodReturnLength;
+    NBAGCLog(@"v18 FAKEFWD sel=%@ retlen=%lu",
+             NSStringFromSelector(invocation.selector), (unsigned long)len);
     if (len > 0) {
         void *zero = calloc(1, len);
         if (zero) {
@@ -1185,6 +1196,38 @@ static void nb_v17_force_sigbit(const char *where) {
              where, (void *)(uintptr_t)p, before, after, after & 1, (after >> 1) & 1);
 }
 
+// v18：运行时回读 12 个静态 patch 站点的指令字，确认修正后的 w1 合成点补丁确实进了
+// 重打包后的主二进制（只读代码页，不写 __TEXT）。
+static void nb_v18_patch_check(void) {
+    static const struct { uint32_t va; uint32_t want; } chk[] = {
+        {0x10256e494u, 0x52800021u}, // IsSessionValidWithId      cset w1,ne -> mov w1,#1
+        {0x10256e49cu, 0x52800021u}, // IsSessionValidWithId      mov  w1,#0  -> mov w1,#1
+        {0x10256e8b4u, 0x52800021u}, // HasVerifiedSessionWithId  cset -> mov w1,#1
+        {0x10256e8bcu, 0x52800021u}, // HasVerifiedSessionWithId  mov0 -> mov w1,#1
+        {0x10256e59cu, 0x52800021u}, // IsAppAttestPassedWithId   cset -> mov w1,#1
+        {0x10256e5a4u, 0x52800021u}, // IsAppAttestPassedWithId   mov0 -> mov w1,#1
+        {0x10256e38cu, 0x52800021u}, // IsGameCenterAllowedAge    cset -> mov w1,#1
+        {0x10256e394u, 0x52800021u}, // IsGameCenterAllowedAge    mov0 -> mov w1,#1
+        {0x10256e9bcu, 0x52800020u}, // GetIsSessionDisabled      cset -> mov w1,#0
+        {0x1025836b8u, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   cset -> mov w1,#1
+        {0x1025836c0u, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   mov0 -> mov w1,#1
+        {0x10256e254u, 0x52800034u}, // IsGameCenterAuthenticated cset w20,ne -> mov w20,#1
+    };
+    int total = (int)(sizeof(chk) / sizeof(chk[0]));
+    int ok = 0;
+    for (int i = 0; i < total; i++) {
+        uint32_t got = 0;
+        uint64_t addr = (uint64_t)chk[i].va + (uint64_t)gNBAGCImageBase;
+        if (!nb_v16_rd(addr, &got, 4)) {
+            NBAGCLog(@"v18 PATCHCHK[%d] va=%#x READFAIL", i, chk[i].va);
+            continue;
+        }
+        if (got == chk[i].want) { ok++; }
+        else NBAGCLog(@"v18 PATCHCHK[%d] va=%#x got=%#x want=%#x MISS", i, chk[i].va, got, chk[i].want);
+    }
+    NBAGCLog(@"v18 PATCHCHK %d/%d", ok, total);
+}
+
 // 观测2：扫所有可写区域找 SESSION_STATUS magic 0x504521a8（小端 a8 21 45 50）
 // 命中 addr = 对象基址 + 0x88c；base = hit - 0x88c。dump +0x864/+0x878/+0x880/+0x88c/+0x870/+0x860
 #define NB_V16_MAXCAND 24
@@ -1816,9 +1859,10 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v17: force GC bit1 + v16 obs)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v18: fix w1 event replies + fake call trace)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
+        nb_v18_patch_check();
     }
 }
 
