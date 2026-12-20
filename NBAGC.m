@@ -62,6 +62,8 @@ static void NBAGCSwizzleInstanceMethod(Class cls, const char *name, IMP newImp, 
 // v23: 运行时观测 helper（纯读，不改行为）
 static void nb_v23_log_block_invoke(const char *tag, void (^block)(NSData *, NSURLResponse *, NSError *));
 static int  nb_v23_walk_stack(uint64_t *out, int max);
+// v24: NSUserDefaults 读取门观测（纯读，不改行为）
+static void NBAGCInstallV24ReadHooks(void);
 
 static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     Class c = objc_getClass(name);
@@ -1954,6 +1956,85 @@ static void NBAGCInstallV20WriteHooks(void) {
 }
 @end
 
+#pragma mark - v24：NSUserDefaults 读取门观测（纯读，不改行为）
+
+// v20 只 hook 了写（setInteger:forKey: 等），没 hook 读。日志里 DATA_SHARING 被反复写 1/0，
+// 但 AGREEMENT_CHECKED 从未被写 —— 无法知道点击时游戏读哪个门、读到什么值。
+// v24 swizzle 三个读方法，先调原实现拿真实返回值，打日志后原样返回。
+// 证伪指标：GETSUM total 点击后必须增长（读路径必过 NSUserDefaults）；focus=关注 key 命中数。
+
+static volatile int gNBAGCV24ReadHooksReady = 0;
+static volatile int gNBAGCV24InReadHook = 0;
+static volatile int gNBAGCV24GetTotal = 0;
+static volatile int gNBAGCV24GetFocus = 0;
+
+static BOOL nb24_is_focus_key(NSString *k) {
+    if (!k) return NO;
+    static NSString *kw[] = {
+        @"DATA_SHARING", @"AGREEMENT_CHECKED", @"SHARE", @"AGREE",
+        @"LOGIN", @"SESSION", @"ONLINE", @"CONSENT", @"VERIF",
+        @"ATTEST", @"DISABLED", @"STATUS", @"DEVICE", @"SIGNIN"
+    };
+    for (int i = 0; i < 14; i++) {
+        if ([k rangeOfString:kw[i] options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+static void nb24_log_get(NSString *sel, NSString *key, id val, BOOL isInt, long long iv) {
+    int total = __sync_add_and_fetch(&gNBAGCV24GetTotal, 1);
+    if (!gNBAGCV24ReadHooksReady || gNBAGCV24InReadHook) return;
+    gNBAGCV24InReadHook = 1;
+    // 证伪指标：无论是否关注 key，每 200 次读取打一次 GETSUM 快照。
+    // total 点击后必须增长 → 证明读路径确实经过 NSUserDefaults（hook 生效）。
+    if (total <= 3 || total % 200 == 0) {
+        NBAGCLog(@"v24 GETSUM total=%d focus=%d last=%@", total, gNBAGCV24GetFocus, key);
+    }
+    if (nb24_is_focus_key(key)) {
+        int focus = __sync_add_and_fetch(&gNBAGCV24GetFocus, 1);
+        NSString *v = isInt ? [NSString stringWithFormat:@"%lld", iv] : nb20_short_obj(val);
+        if (focus <= 400) {
+            NBAGCLog(@"v24 GET#%d/%d %@ key=%@ val=%@", total, focus, sel, key, v);
+        }
+    }
+    gNBAGCV24InReadHook = 0;
+}
+
+@interface NSUserDefaults (NBAGCReadTrace24)
+- (NSInteger)nbagc24_integerForKey:(NSString *)defaultName;
+- (BOOL)nbagc24_boolForKey:(NSString *)defaultName;
+- (id)nbagc24_objectForKey:(NSString *)defaultName;
+@end
+@implementation NSUserDefaults (NBAGCReadTrace24)
+- (NSInteger)nbagc24_integerForKey:(NSString *)defaultName {
+    NSInteger v = [self nbagc24_integerForKey:defaultName];
+    nb24_log_get(@"integerForKey", defaultName, nil, YES, (long long)v);
+    return v;
+}
+- (BOOL)nbagc24_boolForKey:(NSString *)defaultName {
+    BOOL v = [self nbagc24_boolForKey:defaultName];
+    nb24_log_get(@"boolForKey", defaultName, nil, YES, (long long)v);
+    return v;
+}
+- (id)nbagc24_objectForKey:(NSString *)defaultName {
+    id v = [self nbagc24_objectForKey:defaultName];
+    nb24_log_get(@"objectForKey", defaultName, v, NO, 0);
+    return v;
+}
+@end
+
+static void NBAGCInstallV24ReadHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        int before = gNBAGCV20Swizzled;
+        nb20_swz("NSUserDefaults", "integerForKey:", "nbagc24_integerForKey:");
+        nb20_swz("NSUserDefaults", "boolForKey:", "nbagc24_boolForKey:");
+        nb20_swz("NSUserDefaults", "objectForKey:", "nbagc24_objectForKey:");
+        gNBAGCV24ReadHooksReady = 1;
+        NBAGCLog(@"v24 read hooks installed: swizzled=%d total=%d", gNBAGCV20Swizzled - before, gNBAGCV20Swizzled);
+    });
+}
+
 #pragma mark - v7：纯诊断探针（只记录，不改业务行为）
 
 // 目标：确认 v6 之后仍弹「请登录 Game Center 以继续。」时，C++ 主用户流程卡在哪一步：
@@ -2301,7 +2382,8 @@ static void NBAGCInstall(void) {
         NBAGCInstallV10Sampler();
 
         NBAGCInstallV20WriteHooks();
-        NBAGCLog(@"installed. bundle=%@ (v23: completion-block invoke + response-stack trace)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCInstallV24ReadHooks();
+        NBAGCLog(@"installed. bundle=%@ (v24: NSUserDefaults read-gate trace)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
