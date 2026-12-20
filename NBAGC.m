@@ -59,6 +59,9 @@ static void nb_v16_log_gcword(const char *where);
 static void nb_v17_force_sigbit(const char *where);
 static void NBAGCSwizzleClassMethod(Class cls, const char *name, IMP newImp, IMP *outOld);
 static void NBAGCSwizzleInstanceMethod(Class cls, const char *name, IMP newImp, IMP *outOld);
+// v23: 运行时观测 helper（纯读，不改行为）
+static void nb_v23_log_block_invoke(const char *tag, void (^block)(NSData *, NSURLResponse *, NSError *));
+static int  nb_v23_walk_stack(uint64_t *out, int max);
 
 static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     Class c = objc_getClass(name);
@@ -1588,6 +1591,62 @@ static void NBAGCInstallV10Sampler(void) {
     }
 }
 
+#pragma mark - v23：运行时观测（纯读，不改行为）
+
+// 目的：定位「客户端把固定 48B session/login 响应判成失败」的解析函数。
+// arm64 Block 内存布局：isa(+0) flags(+8) reserved(+12) invoke(+16) descriptor(+24)。
+// invoke 就是游戏传入的响应处理函数入口；VA = invoke - slide。
+// 证伪指标：
+//   CBINVOKE 计数为 0 → 请求没走 completionHandler 变体（game 用 delegate）。
+//   inText=0        → invoke 不在主二进制 __text（在其它 dylib/系统库）。
+static volatile int gNBAGCV23CBCount = 0;
+static void nb_v23_log_block_invoke(const char *tag,
+                                    void (^block)(NSData *, NSURLResponse *, NSError *)) {
+    int n = __sync_add_and_fetch(&gNBAGCV23CBCount, 1);
+    if (!block) { NBAGCLog(@"v23 CBINVOKE#%d %s block=nil", n, tag); return; }
+    void *bp = (__bridge void *)block;
+    void *isa = NULL, *invoke = NULL;
+    uint32_t flags = 0;
+    memcpy(&isa,    (uint8_t *)bp + 0,  sizeof(isa));
+    memcpy(&flags,  (uint8_t *)bp + 8,  sizeof(flags));
+    memcpy(&invoke, (uint8_t *)bp + 16, sizeof(invoke));
+    uint64_t va = (uint64_t)(uintptr_t)invoke - (uint64_t)gNBAGCImageBase;
+    int inText = (va >= (uint64_t)kNBAGCCodeLoOff &&
+                  va <  (uint64_t)kNBAGCCodeLoOff + (uint64_t)kNBAGCCodeSize);
+    NBAGCLog(@"v23 CBINVOKE#%d %s block=%p isa=%p flags=%#x invoke=%p va=%#llx inText=%d",
+             n, tag, bp, isa, flags, invoke, (unsigned long long)va, inText);
+}
+
+// 响应到达瞬间抓当前线程 FP 链返回地址（只读栈内存）。
+// 证伪指标：frames=0 → 游戏编译用了 omit-frame-pointer，此路不通。
+static int nb_v23_walk_stack(uint64_t *out, int max) {
+    int n = 0;
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+    uintptr_t slide = (uintptr_t)gNBAGCImageBase;
+    uintptr_t lo = 0x100000000ULL + slide + kNBAGCCodeLoOff;
+    uintptr_t hi = lo + kNBAGCCodeSize;
+    if (lr >= lo && lr < hi && (lr & 3) == 0) {
+        out[n++] = (uint64_t)(lr - slide);
+        if (n >= max) return n;
+    }
+    for (int i = 0; i < 48 && fp > 0x100000 && n < max; i++) {
+        uintptr_t nextfp = 0, ret = 0;
+        vm_size_t sz = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, 8,
+                              (vm_address_t)&nextfp, &sz) != KERN_SUCCESS || sz != 8) break;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(fp + 8), 8,
+                              (vm_address_t)&ret, &sz) != KERN_SUCCESS || sz != 8) break;
+        if (nextfp <= fp) break;                 // FP 链单调递增
+        if (ret >= lo && ret < hi && (ret & 3) == 0) {
+            out[n++] = (uint64_t)(ret - slide);
+            if (n >= max) break;
+        }
+        fp = nextfp;
+    }
+    return n;
+}
+
 #pragma mark NSURLSession 追踪
 
 @interface NSURLSession (NBAGCTrace)
@@ -1637,6 +1696,10 @@ static void NBAGCInstallV10Sampler(void) {
     NBAGCLog(@"REQ %@ %@ body(%lu)=%@", method, url.absoluteString,
              (unsigned long)(request.HTTPBody ? request.HTTPBody.length : 0),
              body.length ? (id)body : (id)@"");
+    // v23：登录请求的 completion block invoke = 游戏响应解析函数入口（纯读）
+    if ([url.absoluteString rangeOfString:@"2kgames.com"].location != NSNotFound) {
+        nb_v23_log_block_invoke("login-req", completionHandler);
+    }
     // v21：2K 请求体完整 hex（≤2048B），看 728B 里是否含 GC 签名/AppAttest 字段或明文 key
     NSData *fullBody = request.HTTPBody;
     if (fullBody.length > 0 && fullBody.length <= 2048 &&
@@ -1664,6 +1727,19 @@ static void NBAGCInstallV10Sampler(void) {
             NSMutableString *hx = [NSMutableString stringWithCapacity:data.length * 2];
             for (NSUInteger i = 0; i < data.length; i++) [hx appendFormat:@"%02x", b[i]];
             NBAGCLog(@"v16 RSPHEX %@ len=%lu hex=%@", url.absoluteString, (unsigned long)data.length, hx);
+        }
+        // v23：响应到达瞬间抓当前线程 FP 链，定位判失败的上游函数（纯读，不改调用）
+        if ([url.absoluteString rangeOfString:@"2kgames.com"].location != NSNotFound) {
+            uint64_t v23f[24];
+            int nv = nb_v23_walk_stack(v23f, 24);
+            NSMutableString *vs = [NSMutableString stringWithCapacity:(NSUInteger)nv * 12];
+            for (int i = 0; i < nv; i++) {
+                if (i) [vs appendString:@","];
+                [vs appendFormat:@"%#llx", (unsigned long long)v23f[i]];
+            }
+            NBAGCLog(@"v23 RSPSTACK %@ frames=%d va=[%@]", url.absoluteString, nv, vs);
+            // 证伪：把真正被调用的 block 的 invoke 再打一次，和 login-req 时对比是否同一函数
+            nb_v23_log_block_invoke("login-rsp", completionHandler);
         }
         completionHandler(data, response, error);
     };
@@ -2225,7 +2301,7 @@ static void NBAGCInstall(void) {
         NBAGCInstallV10Sampler();
 
         NBAGCInstallV20WriteHooks();
-        NBAGCLog(@"installed. bundle=%@ (v22: release IsAppAttestPassed + real DC attest trace)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v23: completion-block invoke + response-stack trace)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
