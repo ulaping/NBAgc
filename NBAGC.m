@@ -1649,6 +1649,39 @@ static int nb_v23_walk_stack(uint64_t *out, int max) {
     return n;
 }
 
+#pragma mark - v25: 48B 登录响应 RESULT 值轮盘实验
+
+// 48B = [RESULT/STRINGCRC/NONE][errorSecondCurrent/DATETIME/<clock>][16B 零终止]
+// 假设：客户端解析 48B 后按 RESULT 的值判成败（NONE -> 失败）。
+// 每次 48B 响应把 rec0 的值词（offset 8..11 大端）改成候选 CRC32，逐次轮换；
+// 游戏约每 10s 自动重试 /login，21 个候选一轮约 3.5 分钟。
+typedef struct { const char *name; uint32_t crc; } nb25_cand_t;
+static const nb25_cand_t kNB25Cands[] = {
+    {"SUCCESS",    0x504521a8},
+    {"OK",         0xd736d92d},
+    {"VALID",      0x7b53f74f},
+    {"TRUE",       0xcb69a139},
+    {"YES",        0xe3407723},
+    {"PASS",       0xf8e53990},
+    {"PASSED",     0x9322d6c1},
+    {"DONE",       0x26b80d1f},
+    {"COMPLETED",  0x7e3a4281},
+    {"ACTIVE",     0xbbe63b84},
+    {"ONLINE",     0x6eca796c},
+    {"READY",      0xdfc1471f},
+    {"AUTHORIZED", 0xcbea60f9},
+    {"CREATED",    0x8d7849a2},
+    {"SUCCEED",    0xcf0e11b8},
+    {"COMPLETE",   0x84544c6f},
+    {"FAILED",     0x6e7364f1},
+    {"INVALID",    0xc4dc849a},
+    {"EXPIRED",    0x260a1351},
+    {"DEFAULT",    0xdc1bfec5},
+    {"NONE",       0x4905ed7b},   // 原值对照
+};
+#define NB25_NCAND ((int)(sizeof(kNB25Cands) / sizeof(kNB25Cands[0])))
+static int gNBAGCV25Seen = 0;
+
 #pragma mark NSURLSession 追踪
 
 @interface NSURLSession (NBAGCTrace)
@@ -1743,7 +1776,28 @@ static int nb_v23_walk_stack(uint64_t *out, int max) {
             // 证伪：把真正被调用的 block 的 invoke 再打一次，和 login-req 时对比是否同一函数
             nb_v23_log_block_invoke("login-rsp", completionHandler);
         }
-        completionHandler(data, response, error);
+        // v25: 48B 响应 -> 把 RESULT 的值词 NONE(4905ed7b) 轮盘替换成候选 CRC32
+        NSData *pass25 = data;
+        if (data.length == 48 &&
+            [url.absoluteString rangeOfString:@"2kgames.com"].location != NSNotFound) {
+            const uint8_t *b25 = (const uint8_t *)data.bytes;
+            if (b25[0] == 0xe3 && b25[1] == 0x92 && b25[2] == 0x06 && b25[3] == 0x95 &&
+                b25[8] == 0x49 && b25[9] == 0x05 && b25[10] == 0xed && b25[11] == 0x7b) {
+                int seen25 = __sync_add_and_fetch(&gNBAGCV25Seen, 1);
+                int idx25 = (seen25 - 1) % NB25_NCAND;
+                nb25_cand_t c25 = kNB25Cands[idx25];
+                NSMutableData *m25 = [data mutableCopy];
+                uint8_t *p25 = (uint8_t *)m25.mutableBytes;
+                p25[8]  = (uint8_t)((c25.crc >> 24) & 0xff);
+                p25[9]  = (uint8_t)((c25.crc >> 16) & 0xff);
+                p25[10] = (uint8_t)((c25.crc >>  8) & 0xff);
+                p25[11] = (uint8_t)( c25.crc        & 0xff);
+                pass25 = m25;
+                NBAGCLog(@"v25 FUDGE #%d idx=%d/%d name=%s crc=%08x (was 4905ed7b)",
+                         seen25, idx25, NB25_NCAND, c25.name, c25.crc);
+            }
+        }
+        completionHandler(pass25, response, error);
     };
     return [self nbagc_dataTaskWithRequest:request completionHandler:wrapped];
 }
@@ -2383,7 +2437,7 @@ static void NBAGCInstall(void) {
 
         NBAGCInstallV20WriteHooks();
         NBAGCInstallV24ReadHooks();
-        NBAGCLog(@"installed. bundle=%@ (v24: NSUserDefaults read-gate trace)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v25: 48B RESULT-value cycling)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
