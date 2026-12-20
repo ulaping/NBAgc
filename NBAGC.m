@@ -1582,107 +1582,211 @@ static void NBAGCInstallV10Sampler(void) {
 
 @end
 
-#pragma mark - v19：同意/设置写入观测（只记录，不改行为）
+#pragma mark - v20：同意/设置写入观测（仅 ObjC swizzle；不再用 __interpose）
 
-// 目的：用户点「启用数据共享/在线游玩」「禁用数据共享/离线游玩」时，看游戏到底写了什么
-// （NSUserDefaults/CFPreferences 的 key、文件写入路径），以及是否走了无回调的 NSURLSession 变体。
-// 全部只读观测 + 直通原函数；gNBAGCInWriteHook 是防重入（NBAGCLog 自己也要 fopen）。
+// v19 用 __DATA,__interpose 拦截 fopen/open/CFPreferencesSetAppValue/SetValue，
+// 但在 iOS 27.2.1 的 dyld4 上 dlsym(RTLD_NEXT,"open") 返回的仍是本 dylib 的 replacement，
+// nb19_open 调 gNBAGCRawOpen 时无限自递归 → 主线程在 dyld 初始化期栈溢出闪退
+// （崩溃报告：nb19_open 帧重复 8 层 + Stack Guard SIGSEGV）。
+// v20 删除全部 __interpose 与 dlsym(RTLD_NEXT)；只保留已验证安全的
+// method_exchangeImplementations，观测 NSUserDefaults / NSFileManager / NSData / NSString /
+// NSArray / NSDictionary 的写入调用。
+// 证伪：点击按钮后若仍无 v20 行 → 写入不走 ObjC 层（可能是 C 层 fstream/fopen/CFPreferences 直调）。
 
 static volatile int gNBAGCWriteHooksReady = 0;
 static volatile int gNBAGCInWriteHook = 0;
+static int gNBAGCV20Swizzled = 0;
 
-typedef FILE *(*nb19_fopen_fn)(const char *, const char *);
-static nb19_fopen_fn gNBAGCRawFopen = NULL;
-static FILE *nb19_fopen(const char *path, const char *mode) {
-    if (!gNBAGCRawFopen) gNBAGCRawFopen = (nb19_fopen_fn)dlsym(RTLD_NEXT, "fopen");
-    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && path && mode &&
-        (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))) {
-        if (strncmp(path, "/dev/", 5) != 0 && !strstr(path, "nbagc_trace.log") && !strstr(path, "nbagc_stack.log")) {
-            gNBAGCInWriteHook = 1;
-            NBAGCLog(@"v19 FWOPEN %s mode=%s", path, mode);
-            gNBAGCInWriteHook = 0;
+static NSString *nb20_short_str(NSString *s) {
+    if (!s) return @"(nil)";
+    if (s.length <= 140) return s;
+    return [[s substringToIndex:140] stringByAppendingString:@"..."];
+}
+
+static NSString *nb20_short_obj(id v) {
+    if (!v) return @"(nil)";
+    NSString *s = nil;
+    @try {
+        if ([v isKindOfClass:[NSData class]]) {
+            s = [NSString stringWithFormat:@"NSData(%lu)", (unsigned long)[(NSData *)v length]];
+        } else if ([v isKindOfClass:[NSString class]]) {
+            s = (NSString *)v;
+        } else {
+            s = [v description];
         }
-    }
-    return gNBAGCRawFopen(path, mode);
+    } @catch (id e) { s = @"(desc-err)"; }
+    return nb20_short_str(s);
 }
 
-typedef int (*nb19_open_fn)(const char *, int, ...);
-static nb19_open_fn gNBAGCRawOpen = NULL;
-static int nb19_open(const char *path, int flags, ...) {
-    mode_t md = 0;
-    int has_mode = (flags & O_CREAT) != 0;
-    if (has_mode) {
-        va_list ap;
-        va_start(ap, flags);
-        md = (mode_t)va_arg(ap, int);
-        va_end(ap);
-    }
-    if (!gNBAGCRawOpen) gNBAGCRawOpen = (nb19_open_fn)dlsym(RTLD_NEXT, "open");
-    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && path &&
-        (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) {
-        gNBAGCInWriteHook = 1;
-        NBAGCLog(@"v19 FOPEN2 %s flags=%#x", path, flags);
-        gNBAGCInWriteHook = 0;
-    }
-    if (has_mode) return gNBAGCRawOpen(path, flags, (int)md);
-    return gNBAGCRawOpen(path, flags);
+static void nb20_write_log(NSString *msg) {
+    if (!gNBAGCWriteHooksReady || gNBAGCInWriteHook) return;
+    gNBAGCInWriteHook = 1;
+    NBAGCLog(@"v20 %@", msg);
+    gNBAGCInWriteHook = 0;
 }
 
-typedef void (*nb19_prefsetapp_fn)(CFPropertyListRef, CFPropertyListRef, CFStringRef);
-static nb19_prefsetapp_fn gNBAGCRawPrefSetApp = NULL;
-static void nb19_SetAppValue(CFPropertyListRef key, CFPropertyListRef value, CFStringRef appID) {
-    if (!gNBAGCRawPrefSetApp) gNBAGCRawPrefSetApp = (nb19_prefsetapp_fn)dlsym(RTLD_NEXT, "CFPreferencesSetAppValue");
-    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && key) {
-        gNBAGCInWriteHook = 1;
-        @try {
-            NSString *ks = (__bridge_transfer NSString *)CFCopyDescription(key);
-            NSString *vs = value ? (__bridge_transfer NSString *)CFCopyDescription(value) : @"(nil)";
-            NSString *as = appID ? (__bridge_transfer NSString *)CFCopyDescription(appID) : @"(nil)";
-            NBAGCLog(@"v19 PREF set app=%@ key=%@ val=%@", as, ks, vs);
-        } @catch (id e) {
-            NBAGCLog(@"v19 PREF set (log err)");
-        }
-        gNBAGCInWriteHook = 0;
+static void nb20_swz(const char *clsName, const char *origSel, const char *mySel) {
+    Class c = objc_getClass(clsName);
+    SEL so = sel_registerName(origSel);
+    SEL sm = sel_registerName(mySel);
+    Method m1 = c ? class_getInstanceMethod(c, so) : NULL;
+    Method m2 = c ? class_getInstanceMethod(c, sm) : NULL;
+    if (m1 && m2) {
+        method_exchangeImplementations(m1, m2);
+        gNBAGCV20Swizzled++;
+    } else {
+        NBAGCLog(@"v20 swz skip %s %s (c=%p m1=%p m2=%p)", clsName, origSel, c, m1, m2);
     }
-    gNBAGCRawPrefSetApp(key, value, appID);
 }
 
-typedef void (*nb19_prefset_fn)(CFPropertyListRef, CFPropertyListRef, CFStringRef, CFStringRef, CFStringRef);
-static nb19_prefset_fn gNBAGCRawPrefSet = NULL;
-static void nb19_SetValue(CFPropertyListRef key, CFPropertyListRef value, CFStringRef appID,
-                          CFStringRef userName, CFStringRef hostName) {
-    if (!gNBAGCRawPrefSet) gNBAGCRawPrefSet = (nb19_prefset_fn)dlsym(RTLD_NEXT, "CFPreferencesSetValue");
-    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && key) {
-        gNBAGCInWriteHook = 1;
-        @try {
-            NSString *ks = (__bridge_transfer NSString *)CFCopyDescription(key);
-            NSString *vs = value ? (__bridge_transfer NSString *)CFCopyDescription(value) : @"(nil)";
-            NSString *as = appID ? (__bridge_transfer NSString *)CFCopyDescription(appID) : @"(nil)";
-            NBAGCLog(@"v19 PREF setv app=%@ key=%@ val=%@", as, ks, vs);
-        } @catch (id e) {
-            NBAGCLog(@"v19 PREF setv (log err)");
-        }
-        gNBAGCInWriteHook = 0;
-    }
-    gNBAGCRawPrefSet(key, value, appID, userName, hostName);
+static void NBAGCInstallV20WriteHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        int before = gNBAGCV20Swizzled;
+        // NSUserDefaults：key/value 写入
+        nb20_swz("NSUserDefaults", "setObject:forKey:", "nbagc20_setObject:forKey:");
+        nb20_swz("NSUserDefaults", "removeObjectForKey:", "nbagc20_removeObjectForKey:");
+        nb20_swz("NSUserDefaults", "setBool:forKey:", "nbagc20_setBool:forKey:");
+        nb20_swz("NSUserDefaults", "setInteger:forKey:", "nbagc20_setInteger:forKey:");
+        nb20_swz("NSUserDefaults", "setFloat:forKey:", "nbagc20_setFloat:forKey:");
+        nb20_swz("NSUserDefaults", "setDouble:forKey:", "nbagc20_setDouble:forKey:");
+        // NSFileManager：建文件/建目录/删除/移动/拷贝
+        nb20_swz("NSFileManager", "createFileAtPath:contents:attributes:", "nbagc20_createFileAtPath:contents:attributes:");
+        nb20_swz("NSFileManager", "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", "nbagc20_createDirectoryAtPath:withIntermediateDirectories:attributes:error:");
+        nb20_swz("NSFileManager", "removeItemAtPath:error:", "nbagc20_removeItemAtPath:error:");
+        nb20_swz("NSFileManager", "moveItemAtPath:toPath:error:", "nbagc20_moveItemAtPath:toPath:error:");
+        nb20_swz("NSFileManager", "copyItemAtPath:toPath:error:", "nbagc20_copyItemAtPath:toPath:error:");
+        // NSData / NSString / NSArray / NSDictionary：写文件
+        nb20_swz("NSData", "writeToFile:options:error:", "nbagc20_data_writeToFile:options:error:");
+        nb20_swz("NSData", "writeToFile:atomically:", "nbagc20_data_writeToFile:atomically:");
+        nb20_swz("NSData", "writeToURL:options:error:", "nbagc20_data_writeToURL:options:error:");
+        nb20_swz("NSString", "writeToFile:atomically:encoding:error:", "nbagc20_str_writeToFile:atomically:encoding:error:");
+        nb20_swz("NSString", "writeToFile:atomically:", "nbagc20_str_writeToFile:atomically:");
+        nb20_swz("NSArray", "writeToFile:atomically:", "nbagc20_arr_writeToFile:atomically:");
+        nb20_swz("NSDictionary", "writeToFile:atomically:", "nbagc20_dict_writeToFile:atomically:");
+        NBAGCLog(@"v20 write hooks installed: swizzled=%d total=%d", gNBAGCV20Swizzled - before, gNBAGCV20Swizzled);
+    });
 }
 
-__attribute__((used)) static struct { const void *replacement; const void *replacee; }
-nb19_interpose_fopen __attribute__((section("__DATA,__interpose"))) = {
-    (const void *)(uintptr_t)&nb19_fopen, (const void *)(uintptr_t)&fopen
-};
-__attribute__((used)) static struct { const void *replacement; const void *replacee; }
-nb19_interpose_open __attribute__((section("__DATA,__interpose"))) = {
-    (const void *)(uintptr_t)&nb19_open, (const void *)(uintptr_t)&open
-};
-__attribute__((used)) static struct { const void *replacement; const void *replacee; }
-nb19_interpose_prefsetapp __attribute__((section("__DATA,__interpose"))) = {
-    (const void *)(uintptr_t)&nb19_SetAppValue, (const void *)(uintptr_t)&CFPreferencesSetAppValue
-};
-__attribute__((used)) static struct { const void *replacement; const void *replacee; }
-nb19_interpose_prefset __attribute__((section("__DATA,__interpose"))) = {
-    (const void *)(uintptr_t)&nb19_SetValue, (const void *)(uintptr_t)&CFPreferencesSetValue
-};
+@interface NSUserDefaults (NBAGCWriteTrace20)
+- (void)nbagc20_setObject:(id)value forKey:(NSString *)defaultName;
+- (void)nbagc20_removeObjectForKey:(NSString *)defaultName;
+- (void)nbagc20_setBool:(BOOL)value forKey:(NSString *)defaultName;
+- (void)nbagc20_setInteger:(NSInteger)value forKey:(NSString *)defaultName;
+- (void)nbagc20_setFloat:(float)value forKey:(NSString *)defaultName;
+- (void)nbagc20_setDouble:(double)value forKey:(NSString *)defaultName;
+@end
+@implementation NSUserDefaults (NBAGCWriteTrace20)
+- (void)nbagc20_setObject:(id)value forKey:(NSString *)defaultName {
+    nb20_write_log([NSString stringWithFormat:@"UD setObject key=%@ val=%@", defaultName, nb20_short_obj(value)]);
+    [self nbagc20_setObject:value forKey:defaultName];
+}
+- (void)nbagc20_removeObjectForKey:(NSString *)defaultName {
+    nb20_write_log([NSString stringWithFormat:@"UD removeObject key=%@", defaultName]);
+    [self nbagc20_removeObjectForKey:defaultName];
+}
+- (void)nbagc20_setBool:(BOOL)value forKey:(NSString *)defaultName {
+    nb20_write_log([NSString stringWithFormat:@"UD setBool key=%@ val=%d", defaultName, (int)value]);
+    [self nbagc20_setBool:value forKey:defaultName];
+}
+- (void)nbagc20_setInteger:(NSInteger)value forKey:(NSString *)defaultName {
+    nb20_write_log([NSString stringWithFormat:@"UD setInteger key=%@ val=%ld", defaultName, (long)value]);
+    [self nbagc20_setInteger:value forKey:defaultName];
+}
+- (void)nbagc20_setFloat:(float)value forKey:(NSString *)defaultName {
+    nb20_write_log([NSString stringWithFormat:@"UD setFloat key=%@ val=%g", defaultName, (double)value]);
+    [self nbagc20_setFloat:value forKey:defaultName];
+}
+- (void)nbagc20_setDouble:(double)value forKey:(NSString *)defaultName {
+    nb20_write_log([NSString stringWithFormat:@"UD setDouble key=%@ val=%g", defaultName, value]);
+    [self nbagc20_setDouble:value forKey:defaultName];
+}
+@end
+
+@interface NSFileManager (NBAGCWriteTrace20)
+- (BOOL)nbagc20_createFileAtPath:(NSString *)path contents:(NSData *)contents attributes:(NSDictionary *)attributes;
+- (BOOL)nbagc20_createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary *)attributes error:(NSError **)error;
+- (BOOL)nbagc20_removeItemAtPath:(NSString *)path error:(NSError **)error;
+- (BOOL)nbagc20_moveItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error;
+- (BOOL)nbagc20_copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error;
+@end
+@implementation NSFileManager (NBAGCWriteTrace20)
+- (BOOL)nbagc20_createFileAtPath:(NSString *)path contents:(NSData *)contents attributes:(NSDictionary *)attributes {
+    nb20_write_log([NSString stringWithFormat:@"FM createFile %@ len=%lu", path, (unsigned long)contents.length]);
+    return [self nbagc20_createFileAtPath:path contents:contents attributes:attributes];
+}
+- (BOOL)nbagc20_createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary *)attributes error:(NSError **)error {
+    nb20_write_log([NSString stringWithFormat:@"FM mkdir %@", path]);
+    return [self nbagc20_createDirectoryAtPath:path withIntermediateDirectories:createIntermediates attributes:attributes error:error];
+}
+- (BOOL)nbagc20_removeItemAtPath:(NSString *)path error:(NSError **)error {
+    nb20_write_log([NSString stringWithFormat:@"FM remove %@", path]);
+    return [self nbagc20_removeItemAtPath:path error:error];
+}
+- (BOOL)nbagc20_moveItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
+    nb20_write_log([NSString stringWithFormat:@"FM move %@ -> %@", srcPath, dstPath]);
+    return [self nbagc20_moveItemAtPath:srcPath toPath:dstPath error:error];
+}
+- (BOOL)nbagc20_copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
+    nb20_write_log([NSString stringWithFormat:@"FM copy %@ -> %@", srcPath, dstPath]);
+    return [self nbagc20_copyItemAtPath:srcPath toPath:dstPath error:error];
+}
+@end
+
+@interface NSData (NBAGCWriteTrace20)
+- (BOOL)nbagc20_data_writeToFile:(NSString *)path options:(NSDataWritingOptions)mask error:(NSError **)errorPtr;
+- (BOOL)nbagc20_data_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile;
+- (BOOL)nbagc20_data_writeToURL:(NSURL *)url options:(NSDataWritingOptions)mask error:(NSError **)errorPtr;
+@end
+@implementation NSData (NBAGCWriteTrace20)
+- (BOOL)nbagc20_data_writeToFile:(NSString *)path options:(NSDataWritingOptions)mask error:(NSError **)errorPtr {
+    nb20_write_log([NSString stringWithFormat:@"DATA write %@ opt=%#lx len=%lu", path, (unsigned long)mask, (unsigned long)self.length]);
+    return [self nbagc20_data_writeToFile:path options:mask error:errorPtr];
+}
+- (BOOL)nbagc20_data_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile {
+    nb20_write_log([NSString stringWithFormat:@"DATA writeA %@ atomically=%d len=%lu", path, (int)useAuxiliaryFile, (unsigned long)self.length]);
+    return [self nbagc20_data_writeToFile:path atomically:useAuxiliaryFile];
+}
+- (BOOL)nbagc20_data_writeToURL:(NSURL *)url options:(NSDataWritingOptions)mask error:(NSError **)errorPtr {
+    nb20_write_log([NSString stringWithFormat:@"DATA writeURL %@ opt=%#lx len=%lu", url, (unsigned long)mask, (unsigned long)self.length]);
+    return [self nbagc20_data_writeToURL:url options:mask error:errorPtr];
+}
+@end
+
+@interface NSString (NBAGCWriteTrace20)
+- (BOOL)nbagc20_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error;
+- (BOOL)nbagc20_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile;
+@end
+@implementation NSString (NBAGCWriteTrace20)
+- (BOOL)nbagc20_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError **)error {
+    nb20_write_log([NSString stringWithFormat:@"STR write %@ enc=%lu len=%lu", path, (unsigned long)enc, (unsigned long)self.length]);
+    return [self nbagc20_str_writeToFile:path atomically:useAuxiliaryFile encoding:enc error:error];
+}
+- (BOOL)nbagc20_str_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile {
+    nb20_write_log([NSString stringWithFormat:@"STR writeA %@ len=%lu", path, (unsigned long)self.length]);
+    return [self nbagc20_str_writeToFile:path atomically:useAuxiliaryFile];
+}
+@end
+
+@interface NSArray (NBAGCWriteTrace20)
+- (BOOL)nbagc20_arr_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile;
+@end
+@implementation NSArray (NBAGCWriteTrace20)
+- (BOOL)nbagc20_arr_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile {
+    nb20_write_log([NSString stringWithFormat:@"ARR write %@ count=%lu", path, (unsigned long)self.count]);
+    return [self nbagc20_arr_writeToFile:path atomically:useAuxiliaryFile];
+}
+@end
+
+@interface NSDictionary (NBAGCWriteTrace20)
+- (BOOL)nbagc20_dict_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile;
+@end
+@implementation NSDictionary (NBAGCWriteTrace20)
+- (BOOL)nbagc20_dict_writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile {
+    nb20_write_log([NSString stringWithFormat:@"DICT write %@ count=%lu", path, (unsigned long)self.count]);
+    return [self nbagc20_dict_writeToFile:path atomically:useAuxiliaryFile];
+}
+@end
 
 #pragma mark - v7：纯诊断探针（只记录，不改业务行为）
 
@@ -2038,14 +2142,12 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v19: consent-write hooks + share text scan + lstack + photofix)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCInstallV20WriteHooks();
+        NBAGCLog(@"installed. bundle=%@ (v20: objc write hooks no interpose + v19 obs)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
         gNBAGCWriteHooksReady = 1;
-        NBAGCLog(@"v19 write hooks armed: fopen=%p open=%p prefapp=%p pref=%p",
-                 (void *)gNBAGCRawFopen, (void *)gNBAGCRawOpen,
-                 (void *)gNBAGCRawPrefSetApp, (void *)gNBAGCRawPrefSet);
     }
 }
 
