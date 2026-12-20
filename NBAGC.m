@@ -34,6 +34,7 @@
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <time.h>
 
 // 自包含定义 ARM64 thread state，避开 iOS SDK 私有头路径差异。
@@ -119,6 +120,22 @@ static void nb_v18_fake_call(NSString *sel) {
 - (BOOL)isMultiplayerGamingRestricted { return NO; }
 - (BOOL)isDefaultLeaderboardIdentifierSet { return YES; }
 - (BOOL)areAllFriendsLoaded { return YES; }
+
+#pragma mark 头像照片（v19：原实现走 forwardInvocation 不回调 → 游戏头像空白）
+
+- (void)loadPhotoForSize:(NSInteger)size withCompletionHandler:(void (^)(UIImage *photo, NSError *error))completionHandler {
+    nb_v18_fake_call(@"loadPhotoForSize");
+    if (!completionHandler) return;
+    UIImage *img = nil;
+    @try {
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(64, 64), NO, 1.0);
+        [[UIColor colorWithRed:0.23 green:0.47 blue:0.85 alpha:1.0] setFill];
+        UIRectFill(CGRectMake(0, 0, 64, 64));
+        img = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+    } @catch (id e) { img = nil; }
+    dispatch_async(dispatch_get_main_queue(), ^{ completionHandler(img, nil); });
+}
 
 #pragma mark 身份信息
 
@@ -237,6 +254,18 @@ static void NBAGCLogLocalResolve(const char *which) {
     int n = __sync_add_and_fetch(&gNBAGCLocalResolveCalls, 1);
     if (n <= 30 || (n % 200) == 0) {
         NBAGCLog(@"%s +[GKLocalPlayer %s] -> fake (call #%d)", kNBAGCTag, which, n);
+        // v19：记录是谁在调 +localPlayer（返回地址栈，去符号由离线脚本用 _symcache 解析）
+        @try {
+            NSArray *st = [NSThread callStackReturnAddresses];
+            NSUInteger m = st.count > 12 ? 12 : st.count;
+            NSMutableString *sb = [NSMutableString stringWithCapacity:160];
+            for (NSUInteger i = 0; i < m; i++) {
+                [sb appendFormat:@"%llx ", (unsigned long long)[st[i] unsignedLongLongValue]];
+            }
+            NBAGCLog(@"v19 LSTACK #%d %s %@", n, which, sb);
+        } @catch (id e) {
+            NBAGCLog(@"v19 LSTACK #%d fail", n);
+        }
     }
 }
 
@@ -602,7 +631,18 @@ static void nb_touch_sendEvent(id self, SEL _cmd, UIEvent *event) {
         int seq = __sync_add_and_fetch(&gNBAGCBurstSeq, 1);
         gNBAGCBurst = 600;   // v13: 600 轮 × 1ms ≈ 600ms 高速采样
         if (gNBAGCScansDone < 4) gNBAGCScanAt = (long)time(NULL) + 3;  // v14: 3s 后内存文本扫描
-        NBAGCLog(@"TOUCH sendEvent touches=%lu -> burst#%d 600ms", (unsigned long)touches.count, seq);
+        double tx = -1.0, ty = -1.0;
+        long ph = -1;
+        @try {
+            UITouch *t = [touches anyObject];
+            if (t) {
+                CGPoint p = [t locationInView:nil];
+                tx = p.x; ty = p.y;
+                ph = (long)t.phase;
+            }
+        } @catch (id e) { }
+        NBAGCLog(@"TOUCH sendEvent touches=%lu phase=%ld x=%.0f y=%.0f -> burst#%d 600ms",
+                 (unsigned long)touches.count, ph, tx, ty, seq);
         nb_v16_log_gcword("touch");
         nb_v17_force_sigbit("touch");
     }
@@ -855,8 +895,13 @@ static const uint8_t kNBPatZh8Login[]  = {0xe8,0xaf,0xb7,0xe7,0x99,0xbb,0xe5,0xb
 static const uint8_t kNBPatZh8Jixu[]   = {0xe4,0xbb,0xa5,0xe7,0xbb,0xa7,0xe7,0xbb,0xad};
 static const uint8_t kNBPatZh16Login[] = {0xf7,0x8b,0x7b,0x76,0x55,0x5f};
 static const uint8_t kNBPatZh16Jixu[]  = {0xe5,0x4e,0xe7,0x7e,0xed,0x7e};
+// v19：新弹窗「数据共享」「在线功能需要」的 UTF-16LE，放最前面，避免被 48 条上限挡住
+static const uint8_t kNBPatZh16Share[]  = {0x70,0x65,0x6e,0x63,0x71,0x51,0xab,0x4e};
+static const uint8_t kNBPatZh16Online[] = {0x28,0x57,0xbf,0x7e,0x9f,0x52,0xfd,0x80,0x00,0x97,0x81,0x89};
 
 static const nb_pat_t kNBScanPats[] = {
+    {"zh16-share",  kNBPatZh16Share,  8},
+    {"zh16-online", kNBPatZh16Online, 12},
     {"zh8-login",  kNBPatZh8Login,  9},
     {"zh8-jixu",   kNBPatZh8Jixu,   9},
     {"zh16-login", kNBPatZh16Login, 6},
@@ -865,7 +910,7 @@ static const nb_pat_t kNBScanPats[] = {
     {"en-signin",  (const uint8_t *)"sign in to Game Center", 22},
 };
 #define NB_SCAN_NPAT ((int)(sizeof(kNBScanPats) / sizeof(kNBScanPats[0])))
-#define NB_SCAN_MAXHITS 48
+#define NB_SCAN_MAXHITS 96
 #define NB_SCAN_MAXPTR 48
 
 static int nb_scan_match(const uint8_t *buf, size_t n, uintptr_t base,
@@ -1199,31 +1244,33 @@ static void nb_v17_force_sigbit(const char *where) {
 // v18：运行时回读 12 个静态 patch 站点的指令字，确认修正后的 w1 合成点补丁确实进了
 // 重打包后的主二进制（只读代码页，不写 __TEXT）。
 static void nb_v18_patch_check(void) {
-    static const struct { uint32_t va; uint32_t want; } chk[] = {
-        {0x10256e494u, 0x52800021u}, // IsSessionValidWithId      cset w1,ne -> mov w1,#1
-        {0x10256e49cu, 0x52800021u}, // IsSessionValidWithId      mov  w1,#0  -> mov w1,#1
-        {0x10256e8b4u, 0x52800021u}, // HasVerifiedSessionWithId  cset -> mov w1,#1
-        {0x10256e8bcu, 0x52800021u}, // HasVerifiedSessionWithId  mov0 -> mov w1,#1
-        {0x10256e59cu, 0x52800021u}, // IsAppAttestPassedWithId   cset -> mov w1,#1
-        {0x10256e5a4u, 0x52800021u}, // IsAppAttestPassedWithId   mov0 -> mov w1,#1
-        {0x10256e38cu, 0x52800021u}, // IsGameCenterAllowedAge    cset -> mov w1,#1
-        {0x10256e394u, 0x52800021u}, // IsGameCenterAllowedAge    mov0 -> mov w1,#1
-        {0x10256e9bcu, 0x52800020u}, // GetIsSessionDisabled      cset -> mov w1,#0
-        {0x1025836b8u, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   cset -> mov w1,#1
-        {0x1025836c0u, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   mov0 -> mov w1,#1
-        {0x10256e254u, 0x52800034u}, // IsGameCenterAuthenticated cset w20,ne -> mov w20,#1
+    static const struct { uint64_t va; uint32_t want; } chk[] = {
+        {0x10256e494ULL, 0x52800021u}, // IsSessionValidWithId      cset w1,ne -> mov w1,#1
+        {0x10256e49cULL, 0x52800021u}, // IsSessionValidWithId      mov  w1,#0  -> mov w1,#1
+        {0x10256e8b4ULL, 0x52800021u}, // HasVerifiedSessionWithId  cset -> mov w1,#1
+        {0x10256e8bcULL, 0x52800021u}, // HasVerifiedSessionWithId  mov0 -> mov w1,#1
+        {0x10256e59cULL, 0x52800021u}, // IsAppAttestPassedWithId   cset -> mov w1,#1
+        {0x10256e5a4ULL, 0x52800021u}, // IsAppAttestPassedWithId   mov0 -> mov w1,#1
+        {0x10256e38cULL, 0x52800021u}, // IsGameCenterAllowedAge    cset -> mov w1,#1
+        {0x10256e394ULL, 0x52800021u}, // IsGameCenterAllowedAge    mov0 -> mov w1,#1
+        {0x10256e9bcULL, 0x52800020u}, // GetIsSessionDisabled      cset -> mov w1,#0
+        {0x1025836b8ULL, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   cset -> mov w1,#1
+        {0x1025836c0ULL, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   mov0 -> mov w1,#1
+        {0x10256e254ULL, 0x52800034u}, // IsGameCenterAuthenticated cset w20,ne -> mov w20,#1
     };
     int total = (int)(sizeof(chk) / sizeof(chk[0]));
     int ok = 0;
     for (int i = 0; i < total; i++) {
         uint32_t got = 0;
-        uint64_t addr = (uint64_t)chk[i].va + (uint64_t)gNBAGCImageBase;
+        uint64_t addr = chk[i].va + (uint64_t)gNBAGCImageBase;
         if (!nb_v16_rd(addr, &got, 4)) {
-            NBAGCLog(@"v18 PATCHCHK[%d] va=%#x READFAIL", i, chk[i].va);
+            NBAGCLog(@"v18 PATCHCHK[%d] va=%#llx base=%#lx addr=%#llx READFAIL", i,
+                     (unsigned long long)chk[i].va, (unsigned long)gNBAGCImageBase, (unsigned long long)addr);
             continue;
         }
         if (got == chk[i].want) { ok++; }
-        else NBAGCLog(@"v18 PATCHCHK[%d] va=%#x got=%#x want=%#x MISS", i, chk[i].va, got, chk[i].want);
+        else NBAGCLog(@"v18 PATCHCHK[%d] va=%#llx got=%#x want=%#x MISS", i,
+                      (unsigned long long)chk[i].va, got, chk[i].want);
     }
     NBAGCLog(@"v18 PATCHCHK %d/%d", ok, total);
 }
@@ -1362,11 +1409,12 @@ static void NBAGCMemScanRun(int idx) {
         int tagcnt[NB_SCAN_NPAT];
         memset(tagcnt, 0, sizeof(tagcnt));
         for (int h = 0; h < nhits; h++) tagcnt[hits[h].tag]++;
-        NBAGCLog(@"v16 TEXTSUM#%d zh8login=%d zh8jixu=%d zh16login=%d zh16jixu=%d en=%d",
-                 idx, tagcnt[0], tagcnt[1], tagcnt[2], tagcnt[3], tagcnt[4] + tagcnt[5]);
+        NBAGCLog(@"v19 TEXTSUM#%d share=%d online=%d zh8login=%d zh8jixu=%d zh16login=%d zh16jixu=%d en=%d",
+                 idx, tagcnt[0], tagcnt[1], tagcnt[2], tagcnt[3], tagcnt[4], tagcnt[5],
+                 tagcnt[6] + tagcnt[7]);
         int showed = 0;
         for (int h = 0; h < nhits && showed < 6; h++) {
-            if (hits[h].tag != 2) continue;   // zh16-login
+            if (hits[h].tag != 4) continue;   // zh16-login（v19 起索引=4）
             uint16_t wb[80];
             if (!nb_v16_rd((uint64_t)hits[h].addr, wb, sizeof(wb))) continue;
             int n = 0;
@@ -1375,6 +1423,20 @@ static void NBAGCMemScanRun(int idx) {
             NSString *s = [NSString stringWithCharacters:wb length:(NSUInteger)n];
             NBAGCLog(@"v16 TEXT#%d.%d @%#lx %@", idx, h, (unsigned long)hits[h].addr, s);
             showed++;
+        }
+        // v19：把「数据共享 / 在线功能需要」命中的整段 UTF-16 文本读出来（证伪：若日志有整句=文本在内存，地址即定位锚点）
+        int showed2 = 0;
+        for (int h = 0; h < nhits && showed2 < 8; h++) {
+            if (hits[h].tag != 0 && hits[h].tag != 1) continue;
+            uint16_t wb[96];
+            if (!nb_v16_rd((uint64_t)hits[h].addr, wb, sizeof(wb))) continue;
+            int n = 0;
+            while (n < 96 && wb[n] != 0) n++;
+            if (n <= 0 || n > 88) continue;
+            NSString *s = [NSString stringWithCharacters:wb length:(NSUInteger)n];
+            NBAGCLog(@"v19 SHARETXT#%d.%d tag=%s @%#lx %@", idx, h,
+                     kNBScanPats[hits[h].tag].tag, (unsigned long)hits[h].addr, s);
+            showed2++;
         }
     }
 
@@ -1467,7 +1529,22 @@ static void NBAGCInstallV10Sampler(void) {
         } else {
             NBAGCLog(@"%s NSURLSession swizzle skipped (m1=%p m2=%p)", kNBAGCTag, m1, m2);
         }
+        // v19：无 completionHandler 的 dataTaskWithRequest: 变体（delegate 方式），只记请求不包装回调
+        SEL o2 = sel_registerName("dataTaskWithRequest:");
+        SEL m2s = sel_registerName("nbagc_dt_request:");
+        Method x1 = class_getInstanceMethod(c, o2);
+        Method x2 = class_getInstanceMethod(c, m2s);
+        if (x1 && x2) {
+            method_exchangeImplementations(x1, x2);
+            NBAGCLog(@"%s NSURLSession dataTaskWithRequest: swizzled", kNBAGCTag);
+        }
     });
+}
+
+- (NSURLSessionDataTask *)nbagc_dt_request:(NSURLRequest *)request {
+    NBAGCLog(@"REQ2 %@ %@ body(%lu)", request.HTTPMethod ?: @"GET", request.URL.absoluteString,
+             (unsigned long)(request.HTTPBody ? request.HTTPBody.length : 0));
+    return [self nbagc_dt_request:request];
 }
 
 - (NSURLSessionDataTask *)nbagc_dataTaskWithRequest:(NSURLRequest *)request
@@ -1504,6 +1581,108 @@ static void NBAGCInstallV10Sampler(void) {
 }
 
 @end
+
+#pragma mark - v19：同意/设置写入观测（只记录，不改行为）
+
+// 目的：用户点「启用数据共享/在线游玩」「禁用数据共享/离线游玩」时，看游戏到底写了什么
+// （NSUserDefaults/CFPreferences 的 key、文件写入路径），以及是否走了无回调的 NSURLSession 变体。
+// 全部只读观测 + 直通原函数；gNBAGCInWriteHook 是防重入（NBAGCLog 自己也要 fopen）。
+
+static volatile int gNBAGCWriteHooksReady = 0;
+static volatile int gNBAGCInWriteHook = 0;
+
+typedef FILE *(*nb19_fopen_fn)(const char *, const char *);
+static nb19_fopen_fn gNBAGCRawFopen = NULL;
+static FILE *nb19_fopen(const char *path, const char *mode) {
+    if (!gNBAGCRawFopen) gNBAGCRawFopen = (nb19_fopen_fn)dlsym(RTLD_NEXT, "fopen");
+    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && path && mode &&
+        (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))) {
+        if (strncmp(path, "/dev/", 5) != 0 && !strstr(path, "nbagc_trace.log") && !strstr(path, "nbagc_stack.log")) {
+            gNBAGCInWriteHook = 1;
+            NBAGCLog(@"v19 FWOPEN %s mode=%s", path, mode);
+            gNBAGCInWriteHook = 0;
+        }
+    }
+    return gNBAGCRawFopen(path, mode);
+}
+
+typedef int (*nb19_open_fn)(const char *, int, ...);
+static nb19_open_fn gNBAGCRawOpen = NULL;
+static int nb19_open(const char *path, int flags, ...) {
+    mode_t md = 0;
+    int has_mode = (flags & O_CREAT) != 0;
+    if (has_mode) {
+        va_list ap;
+        va_start(ap, flags);
+        md = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (!gNBAGCRawOpen) gNBAGCRawOpen = (nb19_open_fn)dlsym(RTLD_NEXT, "open");
+    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && path &&
+        (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) {
+        gNBAGCInWriteHook = 1;
+        NBAGCLog(@"v19 FOPEN2 %s flags=%#x", path, flags);
+        gNBAGCInWriteHook = 0;
+    }
+    if (has_mode) return gNBAGCRawOpen(path, flags, (int)md);
+    return gNBAGCRawOpen(path, flags);
+}
+
+typedef void (*nb19_prefsetapp_fn)(CFPropertyListRef, CFPropertyListRef, CFStringRef);
+static nb19_prefsetapp_fn gNBAGCRawPrefSetApp = NULL;
+static void nb19_SetAppValue(CFPropertyListRef key, CFPropertyListRef value, CFStringRef appID) {
+    if (!gNBAGCRawPrefSetApp) gNBAGCRawPrefSetApp = (nb19_prefsetapp_fn)dlsym(RTLD_NEXT, "CFPreferencesSetAppValue");
+    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && key) {
+        gNBAGCInWriteHook = 1;
+        @try {
+            NSString *ks = (__bridge_transfer NSString *)CFCopyDescription(key);
+            NSString *vs = value ? (__bridge_transfer NSString *)CFCopyDescription(value) : @"(nil)";
+            NSString *as = appID ? (__bridge_transfer NSString *)CFCopyDescription(appID) : @"(nil)";
+            NBAGCLog(@"v19 PREF set app=%@ key=%@ val=%@", as, ks, vs);
+        } @catch (id e) {
+            NBAGCLog(@"v19 PREF set (log err)");
+        }
+        gNBAGCInWriteHook = 0;
+    }
+    gNBAGCRawPrefSetApp(key, value, appID);
+}
+
+typedef void (*nb19_prefset_fn)(CFPropertyListRef, CFPropertyListRef, CFStringRef, CFStringRef, CFStringRef);
+static nb19_prefset_fn gNBAGCRawPrefSet = NULL;
+static void nb19_SetValue(CFPropertyListRef key, CFPropertyListRef value, CFStringRef appID,
+                          CFStringRef userName, CFStringRef hostName) {
+    if (!gNBAGCRawPrefSet) gNBAGCRawPrefSet = (nb19_prefset_fn)dlsym(RTLD_NEXT, "CFPreferencesSetValue");
+    if (gNBAGCWriteHooksReady && !gNBAGCInWriteHook && key) {
+        gNBAGCInWriteHook = 1;
+        @try {
+            NSString *ks = (__bridge_transfer NSString *)CFCopyDescription(key);
+            NSString *vs = value ? (__bridge_transfer NSString *)CFCopyDescription(value) : @"(nil)";
+            NSString *as = appID ? (__bridge_transfer NSString *)CFCopyDescription(appID) : @"(nil)";
+            NBAGCLog(@"v19 PREF setv app=%@ key=%@ val=%@", as, ks, vs);
+        } @catch (id e) {
+            NBAGCLog(@"v19 PREF setv (log err)");
+        }
+        gNBAGCInWriteHook = 0;
+    }
+    gNBAGCRawPrefSet(key, value, appID, userName, hostName);
+}
+
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+nb19_interpose_fopen __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(uintptr_t)&nb19_fopen, (const void *)(uintptr_t)&fopen
+};
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+nb19_interpose_open __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(uintptr_t)&nb19_open, (const void *)(uintptr_t)&open
+};
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+nb19_interpose_prefsetapp __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(uintptr_t)&nb19_SetAppValue, (const void *)(uintptr_t)&CFPreferencesSetAppValue
+};
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+nb19_interpose_prefset __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(uintptr_t)&nb19_SetValue, (const void *)(uintptr_t)&CFPreferencesSetValue
+};
 
 #pragma mark - v7：纯诊断探针（只记录，不改业务行为）
 
@@ -1859,10 +2038,14 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v18: fix w1 event replies + fake call trace)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v19: consent-write hooks + share text scan + lstack + photofix)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
+        gNBAGCWriteHooksReady = 1;
+        NBAGCLog(@"v19 write hooks armed: fopen=%p open=%p prefapp=%p pref=%p",
+                 (void *)gNBAGCRawFopen, (void *)gNBAGCRawOpen,
+                 (void *)gNBAGCRawPrefSetApp, (void *)gNBAGCRawPrefSet);
     }
 }
 
