@@ -54,6 +54,7 @@ static const char *kNBAGCTag = "[NBAGC]";
 
 static void NBAGCLog(NSString *fmt, ...);
 static void NBAGCInstallV10Sampler(void);
+static void nb_v16_log_gcword(const char *where);
 
 static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     Class c = objc_getClass(name);
@@ -590,6 +591,7 @@ static void nb_touch_sendEvent(id self, SEL _cmd, UIEvent *event) {
         gNBAGCBurst = 600;   // v13: 600 轮 × 1ms ≈ 600ms 高速采样
         if (gNBAGCScansDone < 4) gNBAGCScanAt = (long)time(NULL) + 3;  // v14: 3s 后内存文本扫描
         NBAGCLog(@"TOUCH sendEvent touches=%lu -> burst#%d 600ms", (unsigned long)touches.count, seq);
+        nb_v16_log_gcword("touch");
     }
     if (gOrig_sendEvent) ((void (*)(id, SEL, UIEvent *))gOrig_sendEvent)(self, _cmd, event);
 }
@@ -1147,9 +1149,98 @@ static void nb_v15_chain(int idx, nb_strhit_t *hits, int nhits) {
     }
 }
 
+#pragma mark - v16：证伪优先诊断（只读观测，不改任何返回值）
+
+// 观测1：GC 状态字 0x10eb9b000+0x6c（bit0=AUTHENTICATED，bit1=GENERATE_SIGNATURE_SUCCESS）
+static int nb_v16_rd(uint64_t addr, void *dst, size_t len) {
+    if (!addr) return 0;
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr,
+                                         (vm_size_t)len, (vm_address_t)dst, &got);
+    return (kr == KERN_SUCCESS && got == len) ? 1 : 0;
+}
+
+static void nb_v16_log_gcword(const char *where) {
+    uintptr_t addr = (uintptr_t)0x10eb9b000ULL + gNBAGCImageBase + 0x6c;
+    uint8_t v = 0;
+    if (!nb_v16_rd((uint64_t)addr, &v, 1)) {
+        NBAGCLog(@"v16 GCWORD [%s] addr=%#lx READFAIL", where, (unsigned long)addr);
+        return;
+    }
+    NBAGCLog(@"v16 GCWORD [%s] addr=%#lx byte=%#x bit0=%d bit1=%d",
+             where, (unsigned long)addr, v, v & 1, (v >> 1) & 1);
+}
+
+// 观测2：扫所有可写区域找 SESSION_STATUS magic 0x504521a8（小端 a8 21 45 50）
+// 命中 addr = 对象基址 + 0x88c；base = hit - 0x88c。dump +0x864/+0x878/+0x880/+0x88c/+0x870/+0x860
+#define NB_V16_MAXCAND 24
+static void nb_v16_cand_dump(int idx, int n, uintptr_t hit) {
+    if (hit < 0x88c) return;
+    uintptr_t base = hit - 0x88c;
+    uint32_t f860 = 0, f864 = 0, f880 = 0, f88c = 0, f870 = 0;
+    uint64_t f878 = 0, vt = 0;
+    int ok1 = nb_v16_rd(base + 0x860, &f860, 4);
+    int ok2 = nb_v16_rd(base + 0x864, &f864, 4);
+    int ok3 = nb_v16_rd(base + 0x870, &f870, 4);
+    int ok4 = nb_v16_rd(base + 0x878, &f878, 8);
+    int ok5 = nb_v16_rd(base + 0x880, &f880, 4);
+    int ok6 = nb_v16_rd(base + 0x88c, &f88c, 4);
+    nb_v16_rd(base, &vt, 8);
+    NBAGCLog(@"v16 CAND#%d.%d hit=%#lx base=%#lx align=%d ok=%d%d%d%d%d%d vt=%#llx f860=%u f864=%#x f870=%#x f878=%#llx f880=%#x f88c=%#x",
+             idx, n, (unsigned long)hit, (unsigned long)base, (int)((hit & 7) == 4),
+             ok1, ok2, ok3, ok4, ok5, ok6,
+             (unsigned long long)vt, f860, f864, f870,
+             (unsigned long long)f878, f880, f88c);
+}
+
+static void nb_v16_magic_scan(int idx) {
+    enum { CH3 = 256 * 1024 };
+    uint8_t *rd = (uint8_t *)malloc(CH3);
+    if (!rd) { NBAGCLog(@"v16 MAGIC#%d malloc fail", idx); return; }
+    int total = 0, aligned = 0, logged = 0;
+    vm_address_t addr = 0;
+    for (;;) {
+        vm_size_t vsize = 0;
+        struct vm_region_basic_info_64 info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &vsize,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || vsize == 0) break;
+        if ((info.protection & VM_PROT_WRITE) && (info.protection & VM_PROT_READ)) {
+            uintptr_t a = (uintptr_t)addr, end = a + (uintptr_t)vsize;
+            while (a < end) {
+                size_t want = (size_t)(end - a);
+                if (want > CH3) want = CH3;
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, want,
+                                      (vm_address_t)rd, &got) != KERN_SUCCESS || got == 0) break;
+                for (size_t i = 0; i + 4 <= (size_t)got; i++) {
+                    if (rd[i] == 0xa8 && rd[i+1] == 0x21 && rd[i+2] == 0x45 && rd[i+3] == 0x50) {
+                        total++;
+                        uintptr_t hit = a + (uintptr_t)i;
+                        if ((hit & 7) == 4) aligned++;
+                        if (logged < NB_V16_MAXCAND) {
+                            nb_v16_cand_dump(idx, logged, hit);
+                            logged++;
+                        }
+                    }
+                }
+                a += got;
+            }
+        }
+        addr += vsize;
+    }
+    free(rd);
+    NBAGCLog(@"v16 MAGIC#%d total=%d aligned=%d logged=%d", idx, total, aligned, logged);
+}
+
 static void NBAGCMemScanRun(int idx) {
     time_t t0 = time(NULL);
     NBAGCLog(@"v14 MEMSCAN#%d start", idx);
+    nb_v16_log_gcword("scan-start");
     nb_strhit_t *hits = (nb_strhit_t *)calloc(NB_SCAN_MAXHITS, sizeof(nb_strhit_t));
     if (!hits) { NBAGCLog(@"v14 MEMSCAN#%d alloc fail", idx); return; }
     int nhits = 0;
@@ -1209,9 +1300,32 @@ static void NBAGCMemScanRun(int idx) {
                  (unsigned long)hits[h].rbase, (unsigned long)hits[h].rsize);
         nb_log_ctx(idx, hits[h].addr, 48, 144);
     }
+    {
+        int tagcnt[NB_SCAN_NPAT];
+        memset(tagcnt, 0, sizeof(tagcnt));
+        for (int h = 0; h < nhits; h++) tagcnt[hits[h].tag]++;
+        NBAGCLog(@"v16 TEXTSUM#%d zh8login=%d zh8jixu=%d zh16login=%d zh16jixu=%d en=%d",
+                 idx, tagcnt[0], tagcnt[1], tagcnt[2], tagcnt[3], tagcnt[4] + tagcnt[5]);
+        int showed = 0;
+        for (int h = 0; h < nhits && showed < 6; h++) {
+            if (hits[h].tag != 2) continue;   // zh16-login
+            uint16_t wb[80];
+            if (!nb_v16_rd((uint64_t)hits[h].addr, wb, sizeof(wb))) continue;
+            int n = 0;
+            while (n < 80 && wb[n] != 0) n++;
+            if (n <= 0 || n > 72) continue;
+            NSString *s = [NSString stringWithCharacters:wb length:(NSUInteger)n];
+            NBAGCLog(@"v16 TEXT#%d.%d @%#lx %@", idx, h, (unsigned long)hits[h].addr, s);
+            showed++;
+        }
+    }
 
-    // v15：Pass2 改成「堆内命中 → 反向引用 → 对象/类名 → 二级引用」的回溯链
+    // v16：先做 magic 扫描（SESSION_STATUS，关键观测优先落盘），再做 v15 的回溯链
+    // （v15 最后会话停在 DWIN#2 之后、HOP1 之前，chain 的 refscan 很重，放到最后避免拖死关键读数）
+    nb_v16_log_gcword("scan-mid");
+    nb_v16_magic_scan(idx);
     nb_v15_chain(idx, hits, nhits);
+    nb_v16_log_gcword("scan-end");
     int nptr = 0;
     NBAGCLog(@"v14 MEMSCAN#%d done hits=%d ptrhits=%d elapsed=%lds",
              idx, nhits, nptr, (long)(time(NULL) - t0));
@@ -1316,6 +1430,13 @@ static void NBAGCInstallV10Sampler(void) {
         NBAGCLog(@"RSP %@ -> status=%ld len=%lu err=%@ head=%@",
                  url.absoluteString, (long)code, (unsigned long)data.length, error,
                  head.length ? (id)head : (id)@"");
+        // v16: 非 login 请求也记录状态；小响应体打完整 hex（防"200 但 body 是降级/受限"）
+        if (data.length > 0 && data.length <= 512) {
+            const uint8_t *b = (const uint8_t *)data.bytes;
+            NSMutableString *hx = [NSMutableString stringWithCapacity:data.length * 2];
+            for (NSUInteger i = 0; i < data.length; i++) [hx appendFormat:@"%02x", b[i]];
+            NBAGCLog(@"v16 RSPHEX %@ len=%lu hex=%@", url.absoluteString, (unsigned long)data.length, hx);
+        }
         completionHandler(data, response, error);
     };
     return [self nbagc_dataTaskWithRequest:request completionHandler:wrapped];
@@ -1677,7 +1798,8 @@ static void NBAGCInstall(void) {
         // v10: 主线程调用栈采样器 —— 动态抓 ShowSignInDialog 真实地址（不改 __TEXT）
         NBAGCInstallV10Sampler();
 
-        NBAGCLog(@"installed. bundle=%@ (v15: v14 scan + dialog object ref backtrack)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v16: magic scan SESSION_STATUS + GCWORD + RSPHEX)", [[NSBundle mainBundle] bundleIdentifier]);
+        nb_v16_log_gcword("install");
     }
 }
 
