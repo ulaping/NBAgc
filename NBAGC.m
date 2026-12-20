@@ -279,11 +279,13 @@ static void NBAGCV27ResolveRealLocalPlayer(void) {
         memset(&di, 0, sizeof(di));
         int ok = dladdr((void *)imp, &di);
         const char *img = (ok && di.dli_fname) ? di.dli_fname : "?";
-        NBAGCLog(@"v27 RESOLVE image=%s sub=%u off=%#zx imp=%p dl=%d img=%s",
-                 nm, sub, off, (void *)imp, ok, img);
-        if (ok && strstr(img, "GameKit")) gV27RealLocalPlayerIMP = imp;
+        const char *snm = (ok && di.dli_sname) ? di.dli_sname : "?";
+        NBAGCLog(@"v28 RESOLVE image=%s sub=%u off=%#zx imp=%p dl=%d img=%s sym=%s",
+                 nm, sub, off, (void *)imp, ok, img, snm);
+        // v28: v27 只认 "GameKit" 是错的 —— 真 IMP 在 GameCenterFoundation（v27 日志 dladdr 实证）
+        if (ok && (strstr(img, "GameKit") || strstr(img, "GameCenterFoundation"))) gV27RealLocalPlayerIMP = imp;
     }
-    NBAGCLog(@"v27 RESOLVE done realIMP=%p", (void *)gV27RealLocalPlayerIMP);
+    NBAGCLog(@"v28 RESOLVE done realIMP=%p", (void *)gV27RealLocalPlayerIMP);
 }
 
 static int gNBAGCLocalResolveCalls = 0;
@@ -2494,7 +2496,7 @@ static void NBAGCInstall(void) {
 
         NBAGCInstallV20WriteHooks();
         NBAGCInstallV24ReadHooks();
-        NBAGCLog(@"installed. bundle=%@ (v27: real GC identity / no fake localPlayer / real fetchItems+setAuthenticateHandler+verifyPlayer)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v28: real GC identity / accept GameCenterFoundation orig IMP)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
