@@ -351,6 +351,50 @@ static BOOL nb_hook_dc_isSupported(id self, SEL _cmd) {
     return YES;
 }
 
+#pragma mark - v21：真 App Attest 能力探针（不 swizzle，直接调真服务）
+
+// 目的：回答「重签名/企业证书安装的这份 App 在这台真机上，Apple 到底给不给真实 attestation」。
+// 证伪：若 generateKey/attestKey 任一返回 error（DCError 码），说明设备侧证明链不可能满足服务端；
+//       若 attestKey 返回非空 attestation，则 v22 可撤掉 IsAppAttestPassed 强置并走真实流程。
+@interface DCAppAttestService : NSObject
++ (instancetype)sharedService;
+- (BOOL)isSupported;
+- (void)generateKeyWithCompletionHandler:(void (^)(NSString *keyId, NSError *error))completionHandler;
+- (void)attestKey:(NSString *)keyId clientDataHash:(NSData *)clientDataHash
+ completionHandler:(void (^)(NSData *attestationObject, NSError *error))completionHandler;
+- (void)generateAssertion:(NSString *)keyId clientDataHash:(NSData *)clientDataHash
+        completionHandler:(void (^)(NSData *assertionObject, NSError *error))completionHandler;
+@end
+
+static void nb_v21_attest_probe(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        Class dc = NSClassFromString(@"DCAppAttestService");
+        if (!dc) { NBAGCLog(@"v21 ATTEST-NS class=nil"); return; }
+        id svc = [dc sharedService];
+        BOOL sup = [svc isSupported];
+        NBAGCLog(@"v21 ATTEST-NS supported=%d svc=%p", (int)sup, svc);
+        if (!svc) return;
+        [svc generateKeyWithCompletionHandler:^(NSString *keyId, NSError *err) {
+            NBAGCLog(@"v21 ATTEST-GENKEY keyId=%@ err=%@", keyId, err);
+            if (!keyId) return;
+            uint8_t h[32];
+            for (int i = 0; i < 32; i++) h[i] = (uint8_t)(0xA0 + i);
+            NSData *hash = [NSData dataWithBytes:h length:32];
+            [svc attestKey:keyId clientDataHash:hash completionHandler:^(NSData *att, NSError *e2) {
+                uint32_t head = 0;
+                if (att.length >= 4) memcpy(&head, att.bytes, 4);
+                NBAGCLog(@"v21 ATTEST-ATTEST len=%lu head=%#x err=%@",
+                         (unsigned long)att.length, head, e2);
+                [svc generateAssertion:keyId clientDataHash:hash completionHandler:^(NSData *as, NSError *e3) {
+                    uint32_t ah = 0;
+                    if (as.length >= 4) memcpy(&ah, as.bytes, 4);
+                    NBAGCLog(@"v21 ATTEST-ASSERT len=%lu head=%#x err=%@", (unsigned long)as.length, ah, e3);
+                }];
+            }];
+        }];
+    });
+}
+
 #pragma mark - 排行榜 / 成就上报短路
 
 static void nb_hook_reportAchievement(id self, SEL _cmd, void (^completion)(NSError *)) {
@@ -898,6 +942,9 @@ static const uint8_t kNBPatZh16Jixu[]  = {0xe5,0x4e,0xe7,0x7e,0xed,0x7e};
 // v19：新弹窗「数据共享」「在线功能需要」的 UTF-16LE，放最前面，避免被 48 条上限挡住
 static const uint8_t kNBPatZh16Share[]  = {0x70,0x65,0x6e,0x63,0x71,0x51,0xab,0x4e};
 static const uint8_t kNBPatZh16Online[] = {0x28,0x57,0xbf,0x7e,0x9f,0x52,0xfd,0x80,0x00,0x97,0x81,0x89};
+// v21：新文案「请等待设备验证」「正在连接」UTF-16LE
+static const uint8_t kNBPatZh16WaitVerif[] = {0xf7,0x8b,0x49,0x7b,0x85,0x5f,0xbe,0x8b,0x07,0x59,0x8c,0x9a,0xc1,0x8b};
+static const uint8_t kNBPatZh16Connecting[] = {0x63,0x6b,0x28,0x57,0xde,0x8f,0xa5,0x63};
 
 static const nb_pat_t kNBScanPats[] = {
     {"zh16-share",  kNBPatZh16Share,  8},
@@ -908,6 +955,8 @@ static const nb_pat_t kNBScanPats[] = {
     {"zh16-jixu",  kNBPatZh16Jixu,  6},
     {"en-please",  (const uint8_t *)"Please sign in to Game Center", 29},
     {"en-signin",  (const uint8_t *)"sign in to Game Center", 22},
+    {"zh16-waitverif", kNBPatZh16WaitVerif, 14},
+    {"zh16-connecting", kNBPatZh16Connecting, 8},
 };
 #define NB_SCAN_NPAT ((int)(sizeof(kNBScanPats) / sizeof(kNBScanPats[0])))
 #define NB_SCAN_MAXHITS 96
@@ -1253,7 +1302,7 @@ static void nb_v18_patch_check(void) {
         {0x10256e5a4ULL, 0x52800021u}, // IsAppAttestPassedWithId   mov0 -> mov w1,#1
         {0x10256e38cULL, 0x52800021u}, // IsGameCenterAllowedAge    cset -> mov w1,#1
         {0x10256e394ULL, 0x52800021u}, // IsGameCenterAllowedAge    mov0 -> mov w1,#1
-        {0x10256e9bcULL, 0x52800020u}, // GetIsSessionDisabled      cset -> mov w1,#0
+        {0x10256e9bcULL, 0x52800001u}, // GetIsSessionDisabled      cset -> mov w1,#0 (0x52800001)
         {0x1025836b8ULL, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   cset -> mov w1,#1
         {0x1025836c0ULL, 0x52800021u}, // GCUTIL_IsPlayerPhotoDis   mov0 -> mov w1,#1
         {0x10256e254ULL, 0x52800034u}, // IsGameCenterAuthenticated cset w20,ne -> mov w20,#1
@@ -1409,9 +1458,9 @@ static void NBAGCMemScanRun(int idx) {
         int tagcnt[NB_SCAN_NPAT];
         memset(tagcnt, 0, sizeof(tagcnt));
         for (int h = 0; h < nhits; h++) tagcnt[hits[h].tag]++;
-        NBAGCLog(@"v19 TEXTSUM#%d share=%d online=%d zh8login=%d zh8jixu=%d zh16login=%d zh16jixu=%d en=%d",
+        NBAGCLog(@"v19 TEXTSUM#%d share=%d online=%d zh8login=%d zh8jixu=%d zh16login=%d zh16jixu=%d en=%d waitverif=%d connecting=%d",
                  idx, tagcnt[0], tagcnt[1], tagcnt[2], tagcnt[3], tagcnt[4], tagcnt[5],
-                 tagcnt[6] + tagcnt[7]);
+                 tagcnt[6] + tagcnt[7], tagcnt[8], tagcnt[9]);
         int showed = 0;
         for (int h = 0; h < nhits && showed < 6; h++) {
             if (hits[h].tag != 4) continue;   // zh16-login（v19 起索引=4）
@@ -1426,8 +1475,9 @@ static void NBAGCMemScanRun(int idx) {
         }
         // v19：把「数据共享 / 在线功能需要」命中的整段 UTF-16 文本读出来（证伪：若日志有整句=文本在内存，地址即定位锚点）
         int showed2 = 0;
-        for (int h = 0; h < nhits && showed2 < 8; h++) {
-            if (hits[h].tag != 0 && hits[h].tag != 1) continue;
+        for (int h = 0; h < nhits && showed2 < 14; h++) {
+            int tg = hits[h].tag;
+            if (!(tg == 0 || tg == 1 || tg == 8 || tg == 9)) continue;
             uint16_t wb[96];
             if (!nb_v16_rd((uint64_t)hits[h].addr, wb, sizeof(wb))) continue;
             int n = 0;
@@ -1556,6 +1606,15 @@ static void NBAGCInstallV10Sampler(void) {
     NBAGCLog(@"REQ %@ %@ body(%lu)=%@", method, url.absoluteString,
              (unsigned long)(request.HTTPBody ? request.HTTPBody.length : 0),
              body.length ? (id)body : (id)@"");
+    // v21：2K 请求体完整 hex（≤2048B），看 728B 里是否含 GC 签名/AppAttest 字段或明文 key
+    NSData *fullBody = request.HTTPBody;
+    if (fullBody.length > 0 && fullBody.length <= 2048 &&
+        [url.absoluteString rangeOfString:@"2kgames.com"].location != NSNotFound) {
+        const uint8_t *fb = (const uint8_t *)fullBody.bytes;
+        NSMutableString *fh = [NSMutableString stringWithCapacity:fullBody.length * 2];
+        for (NSUInteger i = 0; i < fullBody.length; i++) [fh appendFormat:@"%02x", fb[i]];
+        NBAGCLog(@"v21 BODYFULL %@ len=%lu hex=%@", url.absoluteString, (unsigned long)fullBody.length, fh);
+    }
     if (!completionHandler) {
         return [self nbagc_dataTaskWithRequest:request completionHandler:nil];
     }
@@ -2106,17 +2165,9 @@ static void NBAGCInstall(void) {
         NBAGCSwizzleInstanceMethod(vcMgr, "doneGameCenterAuthentication:", (IMP)nb_hook_vcDoneAuth, &gOrig_vcDoneAuth);
         NBAGCSwizzleInstanceMethod(vcMgr, "verifyPlayer:publicKeyUrl:signature:salt:timestamp:", (IMP)nb_hook_vcVerifyPlayer, &gOrig_vcVerifyPlayer);
 
-        // App Attest（DeviceCheck）
-        Class dc = NBAGCFindClass("DCAppAttestService",
-                                  "/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck");
-        if (dc) {
-            NBAGCSwizzleClassMethod(dc, "isSupported", (IMP)nb_hook_dc_isSupported, NULL);
-            NBAGCSwizzleInstanceMethod(dc, "generateKeyWithCompletionHandler:", (IMP)nb_hook_dc_generateKey, NULL);
-            NBAGCSwizzleInstanceMethod(dc, "attestKey:clientDataHash:completionHandler:", (IMP)nb_hook_dc_attestKey, NULL);
-            NBAGCSwizzleInstanceMethod(dc, "generateAssertion:clientDataHash:completionHandler:", (IMP)nb_hook_dc_generateAssertion, NULL);
-        } else {
-            NBAGCLog(@"%s DCAppAttestService not found", kNBAGCTag);
-        }
+        // App Attest（DeviceCheck）—— v21：不再 swizzle 假实现，改为直接探测真服务能力
+        // （IsAppAttestPassed 仍被静态置 1，游戏不会走这分支；探针本身会打 v21 ATTEST-* 行）
+        nb_v21_attest_probe();
 
         // GKAchievement
         Class ach = objc_getClass("GKAchievement");
@@ -2143,7 +2194,7 @@ static void NBAGCInstall(void) {
         NBAGCInstallV10Sampler();
 
         NBAGCInstallV20WriteHooks();
-        NBAGCLog(@"installed. bundle=%@ (v20: objc write hooks no interpose + v19 obs)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v21: bodyfull + real attest probe + textscan)", [[NSBundle mainBundle] bundleIdentifier]);
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
