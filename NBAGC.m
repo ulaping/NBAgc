@@ -57,6 +57,8 @@ static void NBAGCLog(NSString *fmt, ...);
 static void NBAGCInstallV10Sampler(void);
 static void nb_v16_log_gcword(const char *where);
 static void nb_v17_force_sigbit(const char *where);
+static void NBAGCSwizzleClassMethod(Class cls, const char *name, IMP newImp, IMP *outOld);
+static void NBAGCSwizzleInstanceMethod(Class cls, const char *name, IMP newImp, IMP *outOld);
 
 static Class NBAGCFindClass(const char *name, const char *frameworkPath) {
     Class c = objc_getClass(name);
@@ -410,7 +412,9 @@ static void NBAGCInstallV22AttestTrace(void) {
         NBAGCSwizzleInstanceMethod(dc, "attestKey:clientDataHash:completionHandler:", (IMP)nb_v22_dc_attestKey, &gOrig_DC_attestKey);
         NBAGCSwizzleInstanceMethod(dc, "generateAssertion:clientDataHash:completionHandler:", (IMP)nb_v22_dc_generateAssertion, &gOrig_DC_generateAssertion);
         id svc = nil;
-        @try { svc = [dc sharedService]; } @catch (id e) { svc = nil; }
+        @try {
+            svc = ((id (*)(id, SEL))objc_msgSend)((id)dc, sel_registerName("sharedService"));
+        } @catch (id e) { svc = nil; }
         if (svc) {
             Class rc = object_getClass(svc);
             if (rc && rc != dc) {
