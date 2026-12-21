@@ -308,20 +308,27 @@ static void NBAGCLogLocalResolve(const char *which) {
     }
 }
 
+static __thread int gV29InRealCall = 0;
+
 static GKLocalPlayer *nb_hook_localPlayer(id self, SEL _cmd) {
     if (!gV27RealLocalPlayerIMP) NBAGCV27ResolveRealLocalPlayer();
     if (gV27RealLocalPlayerIMP) {
-        int n = __sync_add_and_fetch(&gV27RealPlayerCalls, 1);
-        GKLocalPlayer *p = ((GKLocalPlayer *(*)(id, SEL))gV27RealLocalPlayerIMP)(self, _cmd);
-        if (n <= 12 || (n % 200) == 0) {
-            NBAGCLog(@"v27 REAL localPlayer #%d -> %@ isAuth=%d gid=%@ tid=%@ alias=%@",
-                     n, p ? NSStringFromClass([p class]) : @"(nil)",
-                     p ? (int)[p isAuthenticated] : 0,
-                     p ? (id)[p gamePlayerID] : (id)@"-",
-                     p ? (id)[p teamPlayerID] : (id)@"-",
-                     p ? (id)[p alias] : (id)@"-");
+        if (gV29InRealCall) {
+            NBAGCLog(@"v29 REENTRY localPlayer -> fake (recursion guard)");
+            return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
         }
-        return p;
+        gV29InRealCall = 1;
+        int n = __sync_add_and_fetch(&gV27RealPlayerCalls, 1);
+        GKLocalPlayer *p = ((GKLocalPlayer *(*)(id, SEL))gV27RealLocalPlayerIMP)(self, sel_registerName("localPlayer"));
+        NBAGCLog(@"v29 CALL localPlayer #%d ret p=%p class=%@", n, (__bridge void *)p,
+                 p ? NSStringFromClass([p class]) : @"(nil)");
+        if (p && (n <= 12 || (n % 200) == 0)) {
+            NBAGCLog(@"v29 REAL localPlayer #%d isAuth=%d gid=%@ tid=%@ alias=%@",
+                     n, (int)[p isAuthenticated],
+                     [p gamePlayerID], [p teamPlayerID], [p alias]);
+        }
+        gV29InRealCall = 0;
+        if (p) return p;
     }
     NBAGCLogLocalResolve("localPlayer");
     return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
@@ -329,20 +336,24 @@ static GKLocalPlayer *nb_hook_localPlayer(id self, SEL _cmd) {
 
 static GKLocalPlayer *nb_hook_local(id self, SEL _cmd) {
     if (!gV27RealLocalPlayerIMP) NBAGCV27ResolveRealLocalPlayer();
-    GKLocalPlayer *p = nil;
     if (gV27RealLocalPlayerIMP) {
-        p = ((GKLocalPlayer *(*)(id, SEL))gV27RealLocalPlayerIMP)(self, _cmd);
+        if (gV29InRealCall) {
+            NBAGCLog(@"v29 REENTRY local -> fake (recursion guard)");
+            return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
+        }
+        gV29InRealCall = 1;
+        int n = __sync_add_and_fetch(&gV27LocalCalls, 1);
+        GKLocalPlayer *p = ((GKLocalPlayer *(*)(id, SEL))gV27RealLocalPlayerIMP)(self, sel_registerName("localPlayer"));
+        NBAGCLog(@"v29 CALL local #%d ret p=%p class=%@", n, (__bridge void *)p,
+                 p ? NSStringFromClass([p class]) : @"(nil)");
+        if (p && (n <= 12 || (n % 200) == 0)) {
+            NBAGCLog(@"v29 REAL local #%d isAuth=%d gid=%@", n, (int)[p isAuthenticated], [p gamePlayerID]);
+        }
+        gV29InRealCall = 0;
+        if (p) return p;
     } else if (gOrig_local) {
-        p = gOrig_local(self, _cmd);
+        return gOrig_local(self, _cmd);
     }
-    int n = __sync_add_and_fetch(&gV27LocalCalls, 1);
-    if (n <= 12 || (n % 200) == 0) {
-        NBAGCLog(@"v27 REAL local #%d realIMP=%p -> %@ isAuth=%d gid=%@",
-                 n, (void *)gV27RealLocalPlayerIMP, p ? NSStringFromClass([p class]) : @"(nil)",
-                 p ? (int)[p isAuthenticated] : 0,
-                 p ? (id)[p gamePlayerID] : (id)@"-");
-    }
-    if (p) return p;
     NBAGCLogLocalResolve("local");
     return (GKLocalPlayer *)[NBAGCFakeLocalPlayer shared];
 }
@@ -2434,6 +2445,36 @@ static void NBAGCSwizzleInstanceMethod(Class cls, const char *name, IMP newImp, 
     NBAGCLog(@"%s hooked -[%s %s]", kNBAGCTag, class_getName(cls), name);
 }
 
+// v29: 打印当前进程签名 entitlement（证伪「真 GC 路能不能走」：没有 game-center entitlement 则 GameKit 不认）
+static void NBAGCV29LogEntitlements(void) {
+    @autoreleasepool {
+        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+        NBAGCLog(@"v29 ENT bundle=%@", bid);
+        void *(*createFromSelf)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+        void *(*copyEnt)(void *, CFStringRef, void **) = (void *(*)(void *, CFStringRef, void **))dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+        if (!createFromSelf || !copyEnt) {
+            NBAGCLog(@"v29 ENT no SecTask syms cf=%p ce=%p", (void *)createFromSelf, (void *)copyEnt);
+            return;
+        }
+        void *task = createFromSelf(NULL);
+        if (!task) { NBAGCLog(@"v29 ENT task=NULL"); return; }
+        const char *keys[4] = {"application-identifier", "com.apple.developer.team-identifier", "com.apple.developer.game-center", "get-task-allow"};
+        for (int i = 0; i < 4; i++) {
+            CFStringRef k = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+            CFTypeRef v = (CFTypeRef)copyEnt(task, k, NULL);
+            if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
+                NBAGCLog(@"v29 ENT %s = %@", keys[i], (__bridge NSString *)v);
+            } else if (v) {
+                NBAGCLog(@"v29 ENT %s = <nonstring>", keys[i]);
+            } else {
+                NBAGCLog(@"v29 ENT %s = (nil)", keys[i]);
+            }
+            if (v) CFRelease(v);
+            CFRelease(k);
+        }
+    }
+}
+
 static void NBAGCInstall(void) {
     @autoreleasepool {
         // GameKit
@@ -2496,7 +2537,8 @@ static void NBAGCInstall(void) {
 
         NBAGCInstallV20WriteHooks();
         NBAGCInstallV24ReadHooks();
-        NBAGCLog(@"installed. bundle=%@ (v28: real GC identity / accept GameCenterFoundation orig IMP)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCLog(@"installed. bundle=%@ (v29: real GC identity + reentry guard + entitlement dump)", [[NSBundle mainBundle] bundleIdentifier]);
+        NBAGCV29LogEntitlements();
         nb_v16_log_gcword("install");
         nb_v17_force_sigbit("install");
         nb_v18_patch_check();
